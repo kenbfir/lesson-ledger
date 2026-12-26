@@ -11,7 +11,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="LessonLedger" />
-  <meta name="theme-color" content="#0f766e" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)" />
 
   <link rel="manifest" href="./manifest.webmanifest" />
@@ -24,20 +24,6 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Install App Banner (shown on mobile browsers when not yet installed) -->
-    <div id="install-banner" class="install-banner hidden" role="region" aria-label="Install app">
-      <div class="container install-banner-inner">
-        <div class="install-banner-text">
-          <strong>Install LessonLedger on your phone</strong>
-          <span id="install-banner-sub">Add to your home screen for full-screen, offline access.</span>
-        </div>
-        <div class="install-banner-actions">
-          <button id="btn-install-app" type="button" class="btn btn-primary btn-sm">Install</button>
-          <button id="btn-dismiss-install" type="button" class="btn btn-ghost btn-sm" aria-label="Dismiss install banner">✕</button>
-        </div>
-      </div>
-    </div>
-
     <!-- Top Header -->
     <header class="app-header">
       <div class="container">
@@ -46,24 +32,21 @@
             <div class="brand-mark" aria-hidden="true">₪</div>
             <div class="brand-text">
               <h1 class="brand-title">LessonLedger</h1>
-              <p class="brand-sub">Math Tutoring Income &amp; Calendar Tracker</p>
+              <p class="brand-sub">Math Tutor Tracker</p>
             </div>
           </div>
 
           <div class="header-actions">
-            <button id="btn-add-event" type="button" class="btn btn-primary btn-sm">
-              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-7-7h14"/></svg>
-              <span>Add Class</span>
-            </button>
             <button id="btn-sync-now" type="button" class="btn btn-secondary btn-sm" title="Sync calendars">
-              <svg id="sync-icon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-              <span class="hide-xs">Sync</span>
+              <svg id="sync-icon" class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+              <span>Sync</span>
             </button>
-            <button id="btn-theme-toggle" type="button" class="btn btn-ghost btn-icon" title="Toggle light/dark theme" aria-label="Toggle light or dark theme">
-              <svg id="theme-icon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+            <button id="btn-add-event" type="button" class="btn btn-primary btn-sm">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m-7-7h14"/></svg>
+              <span>Add</span>
             </button>
-            <button id="btn-export-csv" type="button" class="btn btn-ghost btn-icon" title="Export filtered classes to CSV" aria-label="Export CSV">
-              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+            <button id="btn-theme-toggle" type="button" class="btn btn-ghost btn-icon" title="Switch light or dark theme" aria-label="Switch light or dark theme">
+              <svg id="theme-icon" class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
             </button>
           </div>
         </div>
@@ -80,31 +63,43 @@
           <button type="button" data-tab="changes" class="tab-btn">
             Changes &amp; Lost <span id="tab-count-changes" class="tab-muted tabular-nums"></span>
           </button>
-          <button type="button" data-tab="settings" class="tab-btn">Calendars &amp; Rates</button>
+          <button type="button" data-tab="settings" class="tab-btn">Settings</button>
         </nav>
       </div>
     </header>
 
-    <!-- Filter Bar -->
-    <div class="filter-bar">
+    <!-- Compact Filter Bar -->
+    <div id="filter-bar" class="filter-bar">
       <div class="container filter-bar-inner">
-        <div class="filter-groups">
-          <div class="segmented" role="group" aria-label="Time range">
-            <button type="button" data-period="week" class="seg-btn">Week</button>
-            <button type="button" data-period="month" class="seg-btn active">Month</button>
-            <button type="button" data-period="all" class="seg-btn">All</button>
-          </div>
+        <!-- Mobile single-row dropdown filters (never wraps awkwardly on small phones) -->
+        <div class="mobile-filters">
+          <select id="mobile-period-select" class="filter-select" aria-label="Time period">
+            <option value="week">This Week</option>
+            <option value="month" selected>This Month</option>
+            <option value="all">All Time</option>
+          </select>
+          <select id="mobile-cal-select" class="filter-select" aria-label="Calendar source">
+            <option value="all" selected>All Calendars</option>
+            <option value="personal">Personal Only</option>
+            <option value="employer">Third-Party Only</option>
+          </select>
+        </div>
 
+        <!-- Desktop segmented controls -->
+        <div class="desktop-filters">
+          <div class="segmented" role="group" aria-label="Time range">
+            <button type="button" data-period="week" class="seg-btn">This Week</button>
+            <button type="button" data-period="month" class="seg-btn active">This Month</button>
+            <button type="button" data-period="all" class="seg-btn">All Time</button>
+          </div>
           <div class="segmented" role="group" aria-label="Calendar source">
-            <button type="button" data-calfilter="all" class="seg-btn active">All</button>
+            <button type="button" data-calfilter="all" class="seg-btn active">All Calendars</button>
             <button type="button" data-calfilter="personal" class="seg-btn">Personal</button>
             <button type="button" data-calfilter="employer" class="seg-btn">Third-Party</button>
           </div>
         </div>
 
-        <div class="sync-meta">
-          <span id="sync-status-text" class="tabular-nums">Ready · 2 calendars</span>
-        </div>
+        <div id="sync-status-text" class="sync-meta tabular-nums"></div>
       </div>
     </div>
 
@@ -114,27 +109,35 @@
     <!-- Mobile Bottom Tab Bar -->
     <nav class="mobile-nav" aria-label="Mobile navigation">
       <button type="button" data-tab="overview" class="mobile-tab active">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm10 8h8V11h-8v10zM3 21h8v-6H3v6zm10-18v6h8V3h-8z"/></svg>
+        <span class="mobile-pill">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13h8V3H3v10zm10 8h8V11h-8v10zM3 21h8v-6H3v6zm10-18v6h8V3h-8z"/></svg>
+        </span>
         <span>Overview</span>
       </button>
       <button type="button" data-tab="classes" class="mobile-tab">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+        <span class="mobile-pill">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+        </span>
         <span>Classes</span>
       </button>
       <button type="button" data-tab="payments" class="mobile-tab">
-        <span class="mobile-icon-wrap">
+        <span class="mobile-pill mobile-icon-wrap">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z"/></svg>
           <span id="mobile-dot-unpaid" class="mobile-dot hidden" aria-hidden="true"></span>
         </span>
         <span>Payments</span>
       </button>
       <button type="button" data-tab="changes" class="mobile-tab">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        <span class="mobile-pill">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        </span>
         <span>Lost</span>
       </button>
       <button type="button" data-tab="settings" class="mobile-tab">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/></svg>
-        <span>Rates</span>
+        <span class="mobile-pill">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/></svg>
+        </span>
+        <span>Settings</span>
       </button>
     </nav>
 
@@ -145,6 +148,7 @@
     <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title"></div>
   </div>
 
+  <script src="./engine.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
