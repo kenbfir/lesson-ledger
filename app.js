@@ -121,21 +121,42 @@
         primary: Boolean(c.primary),
         backgroundColor: c.backgroundColor || '#039BE5'
       }));
-      if (!state.settings.personalGoogleCalendarId) {
-        const primary = availableGoogleCalendars.find((c) => c.primary) || availableGoogleCalendars[0];
-        if (primary) state.settings.personalGoogleCalendarId = primary.id;
+
+      state.settings.calendarConfigs = state.settings.calendarConfigs || {};
+      for (const cal of availableGoogleCalendars) {
+        const existing = state.settings.calendarConfigs[cal.id];
+        if (!existing) {
+          let initialMode = 'ignore';
+          if (cal.id === state.settings.personalGoogleCalendarId || (!state.settings.personalGoogleCalendarId && cal.primary)) {
+            initialMode = 'personal';
+          } else if (cal.id === state.settings.employerGoogleCalendarId) {
+            initialMode = 'employer';
+          }
+          state.settings.calendarConfigs[cal.id] = {
+            id: cal.id,
+            summary: cal.summary,
+            backgroundColor: cal.backgroundColor,
+            primary: cal.primary,
+            mode: initialMode,
+            hourlyRate: initialMode === 'employer' ? (Number(state.settings.employerHourlyRate) || 0) : 0
+          };
+        } else {
+          existing.summary = cal.summary;
+          existing.backgroundColor = cal.backgroundColor;
+          existing.primary = cal.primary;
+        }
       }
-      if (!state.settings.employerGoogleCalendarId) {
-        const secondary = availableGoogleCalendars.find((c) => !c.primary);
-        if (secondary) state.settings.employerGoogleCalendarId = secondary.id;
+
+      const personalCfg = Object.values(state.settings.calendarConfigs).find((c) => c.mode === 'personal');
+      if (personalCfg) {
+        state.settings.personalGoogleCalendarId = personalCfg.id;
+        state.settings.personalCalendarName = personalCfg.summary;
+        state.settings.personalCalendarColorHex = personalCfg.backgroundColor;
       }
-      const pCal = availableGoogleCalendars.find((c) => c.id === state.settings.personalGoogleCalendarId);
-      if (pCal && pCal.backgroundColor) state.settings.personalCalendarColorHex = pCal.backgroundColor;
-      const eCal = availableGoogleCalendars.find((c) => c.id === state.settings.employerGoogleCalendarId);
-      if (eCal && eCal.backgroundColor) state.settings.employerCalendarColorHex = eCal.backgroundColor;
+
       saveState();
       render();
-      showToast('Google Calendar connected', `Found ${availableGoogleCalendars.length} calendars. Tap Sync to pull your classes.`, 'success');
+      showToast('Google Calendar connected', `Found ${availableGoogleCalendars.length} calendars. Pick each calendar's role below and tap Sync Now.`, 'success');
     } catch (err) {
       gcalErrorMessage = err.message || String(err);
       render();
@@ -145,10 +166,18 @@
 
   async function syncFromLiveGoogleCalendars() {
     gcalErrorMessage = '';
-    const personalId = state.settings.personalGoogleCalendarId;
-    const employerId = state.settings.employerGoogleCalendarId;
-    if (!personalId && !employerId) {
-      showToast('Select your calendars first', 'Choose your Personal and Third-Party calendars in Settings.', 'warning');
+    const configs = Object.values(state.settings.calendarConfigs || {}).filter((c) => c && c.mode && c.mode !== 'ignore');
+
+    // Backward-compatible fallback if user hadn't refreshed calendar list yet
+    const targets = configs.length > 0
+      ? configs.map((c) => ({ role: c.mode === 'employer' ? 'employer' : 'personal', calId: c.id, summary: c.summary, backgroundColor: c.backgroundColor }))
+      : [
+          ...(state.settings.personalGoogleCalendarId ? [{ role: 'personal', calId: state.settings.personalGoogleCalendarId, summary: state.settings.personalCalendarName, backgroundColor: state.settings.personalCalendarColorHex }] : []),
+          ...(state.settings.employerGoogleCalendarId && state.settings.employerGoogleCalendarId !== state.settings.personalGoogleCalendarId ? [{ role: 'employer', calId: state.settings.employerGoogleCalendarId, summary: state.settings.employerCalendarName, backgroundColor: state.settings.employerCalendarColorHex }] : [])
+        ];
+
+    if (targets.length === 0) {
+      showToast('Select at least one calendar', 'Set your calendars to Personal or Fixed Rate under Settings.', 'warning');
       state.ui.tab = 'settings';
       render();
       return;
@@ -158,17 +187,17 @@
     const timeMin = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString();
     const timeMax = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59).toISOString();
 
-    const targets = [];
-    if (personalId) targets.push({ role: 'personal', calId: personalId });
-    if (employerId && employerId !== personalId) targets.push({ role: 'employer', calId: employerId });
-
     try {
       const totals = { addedTracked: 0, ignoredPersonal: 0, movedCount: 0, canceledCount: 0, restoredCount: 0 };
 
       for (const target of targets) {
         const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(target.calId)}/events?singleEvents=true&orderBy=startTime&maxResults=250&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}`;
         const data = await fetchGoogleApi(url, true);
-        const diff = E.reconcileGoogleCalendarSync(state, target.role, data.items || [], timeMin, timeMax, now);
+        const diff = E.reconcileGoogleCalendarSync(state, target.role, data.items || [], timeMin, timeMax, now, {
+          calendarId: target.calId,
+          summary: target.summary,
+          backgroundColor: target.backgroundColor
+        });
         totals.addedTracked += diff.addedTracked;
         totals.ignoredPersonal += diff.ignoredPersonal;
         totals.movedCount += diff.movedCount;
@@ -179,7 +208,7 @@
       saveState();
       render();
       showToast(
-        'Calendars synced',
+        `Synced ${targets.length} ${targets.length === 1 ? 'calendar' : 'calendars'}`,
         `${totals.addedTracked} new · ${totals.movedCount} moved · ${totals.canceledCount} canceled`,
         'success'
       );
@@ -884,9 +913,11 @@
 
   function renderClassCard(ev, compact = false) {
     const phase = E.getClassPhase(ev);
-    const color = E.getColorMeta(ev.colorId, state.settings);
+    const color = E.getColorMeta(ev.colorId, state.settings, ev);
     const price = E.getClassPrice(ev, state.settings);
     const rateInfo = E.getHourlyRateInfo(ev, state.settings);
+    const effectiveRole = E.getEffectiveCalendarRole(ev, state.settings);
+    const calLabel = ev.calendarName || (effectiveRole === 'employer' ? 'Third-Party' : 'Personal');
     const moved = ev.movedHistory && ev.movedHistory.length > 0;
     const lastMove = moved ? ev.movedHistory[ev.movedHistory.length - 1] : null;
 
@@ -908,7 +939,7 @@
       <div class="class-card">
         <div class="class-card-top">
           <div class="class-card-left">
-            <span class="color-dot" style="background:${color.hex};" title="${color.name}"></span>
+            <span class="color-dot" style="background:${color.hex};" title="${escapeHtml(color.name)}"></span>
             <div class="min-w-0">
               <div class="row-title ${phase === 'canceled' ? 'canceled' : ''}">${escapeHtml(ev.title)}</div>
               <div class="row-meta tabular-nums">
@@ -917,7 +948,7 @@
               </div>
               <div class="row-badges">
                 ${statusBadge}
-                <span class="badge badge-muted">${ev.calendar === 'employer' ? 'Third-Party' : 'Personal'}</span>
+                <span class="badge ${effectiveRole === 'employer' ? 'badge-info' : 'badge-muted'}">${escapeHtml(calLabel)}</span>
                 ${moved ? `<span class="badge badge-info">Moved</span>` : ''}
               </div>
               ${lastMove ? `<div style="font-size:12px; color:var(--info); margin-top:4px;">${E.formatShortDate(lastMove.fromDate)} ${lastMove.fromTime} → ${E.formatShortDate(lastMove.toDate)} ${lastMove.toTime}</div>` : ''}
@@ -1242,24 +1273,97 @@
           ${connected ? `<button type="button" id="btn-disconnect-gcal" class="btn btn-ghost btn-sm">Disconnect</button>` : ''}
         </div>
 
-        ${availableGoogleCalendars.length > 0 ? `
-          <div class="form-grid-2" style="padding-top:8px; border-top:1px solid var(--border);">
-            <label class="field">
-              <span class="field-label">Personal Calendar (filtered by class colors)</span>
-              <select id="set-gcal-personal" class="select">
-                <option value="">— None —</option>
-                ${availableGoogleCalendars.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === s.personalGoogleCalendarId ? 'selected' : ''}>${escapeHtml(c.summary)}${c.primary ? ' (Primary)' : ''}</option>`).join('')}
-              </select>
-            </label>
-            <label class="field">
-              <span class="field-label">Third-Party / Employer Calendar</span>
-              <select id="set-gcal-employer" class="select">
-                <option value="">— None —</option>
-                ${availableGoogleCalendars.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === s.employerGoogleCalendarId ? 'selected' : ''}>${escapeHtml(c.summary)}</option>`).join('')}
-              </select>
-            </label>
-          </div>
-        ` : ''}
+        ${(() => {
+          const calList = Object.values(s.calendarConfigs || {});
+          if (calList.length === 0) return '';
+          return `
+            <div style="padding-top:10px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:8px;">
+              <div style="font-size:12px; color:var(--ink-muted);">
+                <strong style="color:var(--ink);">Your Google Calendars</strong> — match each calendar by its color dot (e.g., set your personal calendar to <strong>Personal</strong> and your third-party calendar to <strong>Third-Party / Fixed Rate</strong>):
+              </div>
+              ${calList.map((cal) => {
+                const evCount = state.events.filter((e) => e.googleCalendarId === cal.id).length;
+                return `
+                  <div class="color-rule-card">
+                    <div class="color-rule-head">
+                      <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+                        <span style="width:18px; height:18px; border-radius:999px; background:${escapeHtml(cal.backgroundColor || '#039BE5')}; display:inline-block; flex-shrink:0; border:1px solid rgba(0,0,0,0.18);"></span>
+                        <div class="min-w-0">
+                          <div style="font-weight:600; font-size:13px;" class="truncate">${escapeHtml(cal.summary)}${cal.primary ? ' (Primary)' : ''}</div>
+                          ${evCount > 0 ? `<div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${evCount} synced ${evCount === 1 ? 'event' : 'events'}</div>` : ''}
+                        </div>
+                      </div>
+                      <span class="badge ${cal.mode === 'employer' ? 'badge-info' : cal.mode === 'personal' ? 'badge-success' : 'badge-muted'}">
+                        ${cal.mode === 'employer' ? 'Fixed Rate' : cal.mode === 'personal' ? 'By Color' : 'Ignored'}
+                      </span>
+                    </div>
+                    <div class="color-rule-inputs" style="${cal.mode === 'employer' ? '' : 'grid-template-columns:1fr;'}">
+                      <select data-cal-mode="${escapeHtml(cal.id)}" class="select" style="min-height:36px; font-size:13px;" aria-label="Role for ${escapeHtml(cal.summary)}">
+                        <option value="ignore" ${cal.mode === 'ignore' ? 'selected' : ''}>Ignore this calendar</option>
+                        <option value="personal" ${cal.mode === 'personal' ? 'selected' : ''}>Personal (filter by event color)</option>
+                        <option value="employer" ${cal.mode === 'employer' ? 'selected' : ''}>Third-Party / Fixed Rate (all events)</option>
+                      </select>
+                      ${cal.mode === 'employer' ? `
+                        <div class="rate-input-wrap">
+                          <span class="rate-unit">₪</span>
+                          <input type="number" min="0" step="5" data-cal-rate="${escapeHtml(cal.id)}" value="${cal.hourlyRate || ''}" placeholder="0" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(cal.summary)}" />
+                          <span class="rate-unit">/h</span>
+                        </div>
+                      ` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+        })()}
+
+        ${(() => {
+          const orgMap = new Map();
+          for (const ev of state.events) {
+            if (!ev.organizerEmail || ev.organizerSelf) continue;
+            const email = ev.organizerEmail.toLowerCase();
+            if (!orgMap.has(email)) orgMap.set(email, { email, count: 0, samples: [] });
+            const o = orgMap.get(email);
+            o.count++;
+            if (o.samples.length < 2 && ev.title && !o.samples.includes(ev.title)) o.samples.push(ev.title);
+          }
+          const orgs = Array.from(orgMap.values()).sort((a, b) => b.count - a.count);
+          if (orgs.length === 0) return '';
+          return `
+            <div style="padding-top:10px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:8px;">
+              <div style="font-size:12px; color:var(--ink-muted);">
+                <strong style="color:var(--ink);">External Invites Detected</strong> — if third-party classes are invited into your main calendar, check the sender below to assign their fixed rate:
+              </div>
+              ${orgs.map((o) => {
+                const rule = (s.organizerRates && s.organizerRates[o.email]) || { enabled: false, label: '', rate: 0, asEmployer: true };
+                return `
+                  <div class="color-rule-card">
+                    <div class="color-rule-head">
+                      <label class="color-rule-toggle" style="min-width:0;">
+                        <input type="checkbox" data-org-toggle="${escapeHtml(o.email)}" ${rule.enabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary); flex-shrink:0;" />
+                        <span class="truncate" style="font-size:12px;">${escapeHtml(o.email)}</span>
+                        <span class="badge badge-info tabular-nums">${o.count}</span>
+                      </label>
+                      <span class="badge ${rule.enabled ? 'badge-success' : 'badge-muted'}">${rule.enabled ? 'Third-Party' : 'Default'}</span>
+                    </div>
+                    ${o.samples.length ? `<div style="font-size:12px; color:var(--ink-muted);" class="truncate">Found: ${escapeHtml(o.samples.map((t) => `"${t}"`).join(', '))}</div>` : ''}
+                    ${rule.enabled ? `
+                      <div class="color-rule-inputs">
+                        <input type="text" data-org-label="${escapeHtml(o.email)}" value="${escapeHtml(rule.label || '')}" placeholder="Label (e.g., Employer)" class="input" style="min-height:36px; font-size:13px;" />
+                        <div class="rate-input-wrap">
+                          <span class="rate-unit">₪</span>
+                          <input type="number" min="0" step="5" data-org-rate="${escapeHtml(o.email)}" value="${rule.rate || ''}" placeholder="0" class="tabular-nums" />
+                          <span class="rate-unit">/h</span>
+                        </div>
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+        })()}
       </section>
 
       <div class="two-col">
@@ -1381,7 +1485,7 @@
                 <h2 class="card-title">Data &amp; Backup</h2>
                 <p class="card-sub">Export reports or back up your device data.</p>
               </div>
-              <span class="badge badge-muted tabular-nums">v5</span>
+              <span class="badge badge-muted tabular-nums">v6</span>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button type="button" id="btn-export-csv-settings" class="btn btn-secondary btn-sm">Export CSV</button>
@@ -1534,26 +1638,66 @@
         showToast('Disconnected', 'Google Calendar session cleared', 'info');
       });
     }
-    const selPersonal = main.querySelector('#set-gcal-personal');
-    if (selPersonal) {
-      selPersonal.addEventListener('change', () => {
-        state.settings.personalGoogleCalendarId = selPersonal.value;
-        const found = availableGoogleCalendars.find((c) => c.id === selPersonal.value);
-        if (found && found.backgroundColor) state.settings.personalCalendarColorHex = found.backgroundColor;
+    main.querySelectorAll('[data-cal-mode]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const cid = sel.dataset.calMode;
+        const cfg = state.settings.calendarConfigs && state.settings.calendarConfigs[cid];
+        if (!cfg) return;
+        cfg.mode = sel.value;
+        if (cfg.mode === 'personal') {
+          state.settings.personalGoogleCalendarId = cfg.id;
+          state.settings.personalCalendarName = cfg.summary;
+          state.settings.personalCalendarColorHex = cfg.backgroundColor || state.settings.personalCalendarColorHex;
+        }
+        saveState();
+        render();
+        showToast(`${cfg.summary}`, `Set to ${cfg.mode === 'employer' ? 'Fixed Rate' : cfg.mode === 'personal' ? 'Personal (by color)' : 'Ignored'} — tap Sync Now`, 'info');
+      });
+    });
+    main.querySelectorAll('[data-cal-rate]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const cid = inp.dataset.calRate;
+        const cfg = state.settings.calendarConfigs && state.settings.calendarConfigs[cid];
+        if (!cfg) return;
+        cfg.hourlyRate = Math.max(0, Number(inp.value) || 0);
+        saveState();
+        render();
+        showToast(`${cfg.summary} rate updated`, `${E.formatILS(cfg.hourlyRate)}/hr`, 'success');
+      });
+    });
+
+    main.querySelectorAll('[data-org-toggle]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const email = cb.dataset.orgToggle;
+        state.settings.organizerRates = state.settings.organizerRates || {};
+        const ex = state.settings.organizerRates[email] || { enabled: false, label: '', rate: 0, asEmployer: true };
+        ex.enabled = cb.checked;
+        state.settings.organizerRates[email] = ex;
         saveState();
         render();
       });
-    }
-    const selEmployer = main.querySelector('#set-gcal-employer');
-    if (selEmployer) {
-      selEmployer.addEventListener('change', () => {
-        state.settings.employerGoogleCalendarId = selEmployer.value;
-        const found = availableGoogleCalendars.find((c) => c.id === selEmployer.value);
-        if (found && found.backgroundColor) state.settings.employerCalendarColorHex = found.backgroundColor;
-        saveState();
-        render();
+    });
+    main.querySelectorAll('[data-org-label]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const email = inp.dataset.orgLabel;
+        if (state.settings.organizerRates && state.settings.organizerRates[email]) {
+          state.settings.organizerRates[email].label = inp.value.trim();
+          saveState();
+          render();
+        }
       });
-    }
+    });
+    main.querySelectorAll('[data-org-rate]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const email = inp.dataset.orgRate;
+        if (state.settings.organizerRates && state.settings.organizerRates[email]) {
+          state.settings.organizerRates[email].rate = Math.max(0, Number(inp.value) || 0);
+          saveState();
+          render();
+          showToast('Organizer rate updated', `${E.formatILS(state.settings.organizerRates[email].rate)}/hr`, 'success');
+        }
+      });
+    });
 
     main.querySelectorAll('[data-color-toggle]').forEach((cb) => {
       cb.addEventListener('change', () => {
@@ -1748,7 +1892,7 @@
       }
     });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js?v=5').then((reg) => {
+      navigator.serviceWorker.register('./sw.js?v=6').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     });

@@ -56,13 +56,17 @@
     return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
   }
 
-  function getColorMeta(colorId, settings) {
+  function getColorMeta(colorId, settings, ev) {
     const id = colorId ? String(colorId) : 'default';
     if (id === 'default') {
+      const evHex = ev && ev.calendarColorHex;
+      const fallbackHex = ev && ev.calendar === 'employer'
+        ? (settings && settings.employerCalendarColorHex) || '#3F51B5'
+        : (settings && settings.personalCalendarColorHex) || '#039BE5';
       return {
         id: 'default',
-        name: 'Calendar Default',
-        hex: (settings && settings.personalCalendarColorHex) || '#039BE5'
+        name: (ev && ev.calendarName) ? `${ev.calendarName} (Default)` : 'Calendar Default',
+        hex: evHex || fallbackHex
       };
     }
     return GCAL_COLORS.find((c) => c.id === id) || GCAL_COLORS[0];
@@ -70,7 +74,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -92,6 +96,8 @@
         googleClientId: '',
         personalGoogleCalendarId: '',
         employerGoogleCalendarId: '',
+        calendarConfigs: {},
+        organizerRates: {},
         personalClassColors: {},
         studentRates: []
       },
@@ -126,6 +132,12 @@
     const mergedSettings = {
       ...fresh.settings,
       ...(raw.settings || {}),
+      calendarConfigs: (raw.settings && raw.settings.calendarConfigs && typeof raw.settings.calendarConfigs === 'object')
+        ? { ...raw.settings.calendarConfigs }
+        : {},
+      organizerRates: (raw.settings && raw.settings.organizerRates && typeof raw.settings.organizerRates === 'object')
+        ? { ...raw.settings.organizerRates }
+        : {},
       personalClassColors: cleanedColors,
       studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : []
     };
@@ -150,7 +162,7 @@
     const changeLog = Array.isArray(raw.changeLog) ? raw.changeLog : [];
 
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),
@@ -165,18 +177,52 @@
     };
   }
 
+  function getOrganizerRule(ev, settings) {
+    if (!ev || !ev.organizerEmail || ev.organizerSelf) return null;
+    const rule = settings?.organizerRates?.[String(ev.organizerEmail).toLowerCase()];
+    return rule && rule.enabled ? rule : null;
+  }
+
+  function getEffectiveCalendarRole(ev, settings) {
+    if (!ev) return 'personal';
+    const orgRule = getOrganizerRule(ev, settings);
+    if (orgRule && orgRule.asEmployer !== false) return 'employer';
+    if (ev.googleCalendarId && settings?.calendarConfigs?.[ev.googleCalendarId]) {
+      const m = settings.calendarConfigs[ev.googleCalendarId].mode;
+      if (m === 'employer' || m === 'personal') return m;
+    }
+    return ev.calendar === 'employer' ? 'employer' : 'personal';
+  }
+
   function isTrackedMathClass(ev, settings) {
     if (!ev) return false;
-    if (ev.calendar === 'employer') return true;
-    const cfg = settings?.personalClassColors?.[String(ev.colorId)];
+    // If calendar is explicitly set to 'ignore' in calendarConfigs, hide its events
+    if (ev.googleCalendarId && settings?.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') {
+      return false;
+    }
+    if (getOrganizerRule(ev, settings)) return true;
+    if (getEffectiveCalendarRole(ev, settings) === 'employer') return true;
+    const cfg = settings?.personalClassColors?.[String(ev.colorId || 'default')];
     return Boolean(cfg && cfg.enabled);
   }
 
   function getHourlyRateInfo(ev, settings) {
-    if (ev.calendar === 'employer') {
+    const orgRule = getOrganizerRule(ev, settings);
+    if (orgRule) {
       return {
-        rate: Number(settings.employerHourlyRate) || 0,
-        source: 'Third-party fixed rate'
+        rate: Number(orgRule.rate) || 0,
+        source: orgRule.label || `Invited by ${ev.organizerEmail}`
+      };
+    }
+    const role = getEffectiveCalendarRole(ev, settings);
+    if (role === 'employer') {
+      const calCfg = ev.googleCalendarId ? settings?.calendarConfigs?.[ev.googleCalendarId] : null;
+      const calRate = calCfg && Number(calCfg.hourlyRate) > 0
+        ? Number(calCfg.hourlyRate)
+        : Number(settings.employerHourlyRate) || 0;
+      return {
+        rate: calRate,
+        source: (calCfg && calCfg.summary) ? `${calCfg.summary} rate` : 'Third-party fixed rate'
       };
     }
     const hay = `${ev.student || ''} ${ev.title || ''}`.toLowerCase();
@@ -189,11 +235,11 @@
         source: `Student rate (${studentMatch.studentName})`
       };
     }
-    const colorCfg = settings.personalClassColors?.[String(ev.colorId)];
+    const colorCfg = settings.personalClassColors?.[String(ev.colorId || 'default')];
     if (colorCfg && colorCfg.rate !== undefined && colorCfg.rate !== null) {
       return {
         rate: Number(colorCfg.rate) || 0,
-        source: colorCfg.label || getColorMeta(ev.colorId).name
+        source: colorCfg.label || getColorMeta(ev.colorId, settings, ev).name
       };
     }
     return {
@@ -239,14 +285,17 @@
   function filterTrackedClasses(state, nowDate = new Date()) {
     return state.events
       .filter((ev) => isTrackedMathClass(ev, state.settings))
-      .filter((ev) => state.ui.calendarFilter === 'all' || ev.calendar === state.ui.calendarFilter)
+      .filter((ev) => state.ui.calendarFilter === 'all' || getEffectiveCalendarRole(ev, state.settings) === state.ui.calendarFilter)
       .filter((ev) => isInSelectedPeriod(ev.date, state.ui.period, nowDate))
       .sort((a, b) => (b.date + b.startTime).localeCompare(a.date + a.startTime));
   }
 
   function filterIgnoredPersonalEvents(state, nowDate = new Date()) {
     return state.events
-      .filter((ev) => ev.calendar === 'personal' && !isTrackedMathClass(ev, state.settings))
+      .filter((ev) => {
+        if (ev.googleCalendarId && state.settings?.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') return false;
+        return getEffectiveCalendarRole(ev, state.settings) === 'personal' && !isTrackedMathClass(ev, state.settings);
+      })
       .filter((ev) => isInSelectedPeriod(ev.date, state.ui.period, nowDate))
       .sort((a, b) => (a.date + a.startTime).localeCompare(b.date + b.startTime));
   }
@@ -267,7 +316,8 @@
     for (const ev of classes) {
       const price = getClassPrice(ev, settings);
       const phase = getClassPhase(ev, nowMs);
-      const bucket = byCalendar[ev.calendar] || byCalendar.personal;
+      const role = getEffectiveCalendarRole(ev, settings);
+      const bucket = byCalendar[role] || byCalendar.personal;
 
       if (ev.movedHistory && ev.movedHistory.length > 0 && phase !== 'canceled') {
         rescheduledCount++;
@@ -339,20 +389,19 @@
 
   /**
    * Reconciles a live Google Calendar events.list response against the local snapshot.
-   * Detects:
-   *  - Newly added events (preserving non-class personal events as ignored)
-   *  - Moved/rescheduled events (same Google Calendar event ID, changed date/time/duration)
-   *  - Deleted/canceled events (either status === 'cancelled' or vanished from the active window)
-   *  - Restored events (previously canceled event reappearing as active)
-   * Preserves paymentStatus, paymentMethod, paidAt, paymentNote across syncs.
+   * Supports multi-calendar metadata (calendarId, summary, backgroundColor) and external organizer tracking.
    */
-  function reconcileGoogleCalendarSync(state, calendarRole, googleItems, windowStartIso, windowEndIso, nowDate = new Date()) {
+  function reconcileGoogleCalendarSync(state, calendarRole, googleItems, windowStartIso, windowEndIso, nowDate = new Date(), calMeta = null) {
     const seenActiveIds = new Set();
     const explicitCancelledIds = new Set();
     const windowStartMs = new Date(windowStartIso).getTime();
     const windowEndMs = new Date(windowEndIso).getTime();
     const ts = makeTimestamp(nowDate);
     const todayIso = toLocalISO(nowDate);
+
+    const calId = calMeta && calMeta.calendarId ? String(calMeta.calendarId) : '';
+    const calSummary = calMeta && calMeta.summary ? String(calMeta.summary) : '';
+    const calBgHex = calMeta && calMeta.backgroundColor ? String(calMeta.backgroundColor) : '';
 
     let addedTracked = 0;
     let ignoredPersonal = 0;
@@ -362,14 +411,15 @@
 
     for (const item of googleItems || []) {
       if (!item || !item.id) continue;
-      const eventId = `gcal:${calendarRole}:${item.id}`;
+      const eventId = calId ? `gcal:${calId}:${item.id}` : `gcal:${calendarRole}:${item.id}`;
+      const legacyId = `gcal:${calendarRole}:${item.id}`;
 
       if (item.status === 'cancelled') {
         explicitCancelledIds.add(eventId);
+        explicitCancelledIds.add(legacyId);
         continue;
       }
 
-      // Skip all-day events (no dateTime)
       if (!item.start?.dateTime || !item.end?.dateTime) continue;
 
       const startDt = new Date(item.start.dateTime);
@@ -377,24 +427,29 @@
       if (Number.isNaN(startDt.getTime()) || Number.isNaN(endDt.getTime())) continue;
 
       seenActiveIds.add(eventId);
+      seenActiveIds.add(legacyId);
 
       const dateStr = toLocalISO(startDt);
       const startTime = `${String(startDt.getHours()).padStart(2, '0')}:${String(startDt.getMinutes()).padStart(2, '0')}`;
       const durationMin = Math.max(15, Math.round((endDt.getTime() - startDt.getTime()) / 60000));
       const title = String(item.summary || 'Untitled Class').trim();
       const student = extractStudentName(title);
-      // Personal events with no individual colorId use the calendar's 'default' color (can be toggled on/off in Settings)
-      const colorId = calendarRole === 'employer'
-        ? String(item.colorId || state.settings.employerColorId)
-        : String(item.colorId || 'default');
+      const colorId = item.colorId ? String(item.colorId) : 'default';
+      const organizerEmail = (item.organizer && item.organizer.email) ? String(item.organizer.email).toLowerCase() : '';
+      const organizerSelf = Boolean(item.organizer && item.organizer.self);
 
-      const existing = state.events.find((e) => e.id === eventId);
+      const existing = state.events.find((e) => e.id === eventId || (e.id === legacyId && (!e.googleCalendarId || !calId || e.googleCalendarId === calId)));
 
       if (!existing) {
         const newEv = {
           id: eventId,
           source: 'gcal',
           calendar: calendarRole,
+          googleCalendarId: calId,
+          calendarName: calSummary,
+          calendarColorHex: calBgHex,
+          organizerEmail,
+          organizerSelf,
           colorId,
           student,
           title,
@@ -423,6 +478,13 @@
         const oldDur = existing.durationMin;
         const oldPrice = getClassPrice(existing, state.settings);
 
+        existing.id = eventId;
+        existing.calendar = calendarRole;
+        if (calId) existing.googleCalendarId = calId;
+        if (calSummary) existing.calendarName = calSummary;
+        if (calBgHex) existing.calendarColorHex = calBgHex;
+        existing.organizerEmail = organizerEmail;
+        existing.organizerSelf = organizerSelf;
         existing.title = title;
         existing.student = student;
         existing.colorId = colorId;
@@ -445,7 +507,7 @@
               type: 'restored',
               eventId: existing.id,
               student: existing.student,
-              calendar: existing.calendar,
+              calendar: getEffectiveCalendarRole(existing, state.settings),
               summary: 'Reappeared in Google Calendar — restored to schedule',
               deltaILS: restoredPrice,
               detail: `${formatShortDate(dateStr)} ${startTime} (${durationMin}m)`
@@ -471,7 +533,7 @@
               type: 'rescheduled',
               eventId: existing.id,
               student: existing.student,
-              calendar: existing.calendar,
+              calendar: getEffectiveCalendarRole(existing, state.settings),
               summary: diff === 0
                 ? 'Moved in Google Calendar (₪0 lost)'
                 : `Moved & duration changed (${diff > 0 ? '+' : '−'}${formatILS(Math.abs(diff))})`,
@@ -484,9 +546,13 @@
       }
     }
 
-    // Detect deleted/cancelled events within the synced window
+    // Detect deleted/cancelled events within the synced window for this specific calendar
     for (const ev of state.events) {
-      if (ev.source !== 'gcal' || ev.calendar !== calendarRole || ev.status === 'canceled') continue;
+      if (ev.source !== 'gcal' || ev.status === 'canceled') continue;
+      const belongsToThisCal = calId
+        ? (ev.googleCalendarId === calId || (!ev.googleCalendarId && ev.calendar === calendarRole))
+        : (ev.calendar === calendarRole);
+      if (!belongsToThisCal) continue;
       if (seenActiveIds.has(ev.id)) continue;
 
       const evDateTimeMs = new Date(`${ev.date}T${ev.startTime}:00`).getTime();
@@ -507,8 +573,8 @@
           type: 'canceled',
           eventId: ev.id,
           student: ev.student || ev.title,
-          calendar: ev.calendar,
-          summary: `Deleted from ${calendarRole === 'employer' ? 'Third-Party' : 'Personal'} calendar — logged as canceled`,
+          calendar: getEffectiveCalendarRole(ev, state.settings),
+          summary: `Deleted from ${calSummary || (calendarRole === 'employer' ? 'Third-Party' : 'Personal')} — logged as canceled`,
           deltaILS: -price,
           detail: `Original slot: ${formatShortDate(ev.date)} ${ev.startTime} (${ev.durationMin}m)`
         });
@@ -528,8 +594,9 @@
       if (!isTrackedMathClass(ev, state.settings)) return false;
       if (!isInSelectedPeriod(ev.date, state.ui.period, nowDate)) return false;
       if (getClassPhase(ev, nowMs) !== 'completed' || ev.paymentStatus !== 'unpaid') return false;
-      if (groupKey === '__employer__') return ev.calendar === 'employer';
-      return ev.calendar === 'personal' && (ev.student || ev.title) === groupKey;
+      const role = getEffectiveCalendarRole(ev, state.settings);
+      if (groupKey === '__employer__') return role === 'employer';
+      return role === 'personal' && (ev.student || ev.title) === groupKey;
     });
 
     let totalILS = 0;
@@ -554,6 +621,7 @@
     getColorMeta,
     createCleanState,
     migrateAndSanitizeState,
+    getEffectiveCalendarRole,
     isTrackedMathClass,
     getHourlyRateInfo,
     getClassPrice,

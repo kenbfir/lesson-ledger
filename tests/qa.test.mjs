@@ -41,7 +41,7 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   };
 
   const clean = E.migrateAndSanitizeState(legacyV2, NOW);
-  assert.equal(clean.schemaVersion, 5);
+  assert.equal(clean.schemaVersion, 6);
   assert.equal(clean.settings.employerHourlyRate, 0);
   assert.equal(clean.settings.defaultPrivateRate, 0);
   assert.equal(clean.settings.googleClientId, 'my-client-id.apps.googleusercontent.com');
@@ -178,3 +178,42 @@ test('GCAL_COLORS includes Calendar Default plus all 11 official Google Calendar
   const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
   assert.equal(metrics.projectedILS, 440);
 });
+
+test('Separates two calendars with two different default colors (blueish personal vs brown third-party) and external organizer invites', () => {
+  const state = E.createCleanState(NOW);
+  state.settings.calendarConfigs = {
+    'cal-blue': { id: 'cal-blue', summary: 'My Calendar', backgroundColor: '#039BE5', primary: true, mode: 'personal', hourlyRate: 0 },
+    'cal-brown': { id: 'cal-brown', summary: 'Partner Math Center', backgroundColor: '#795548', primary: false, mode: 'employer', hourlyRate: 145 }
+  };
+  state.settings.personalClassColors['default'] = { enabled: true, label: 'Private', rate: 200 };
+  state.settings.organizerRates['boss@partner.org'] = { enabled: true, label: 'Partner Invite', rate: 145, asEmployer: true };
+
+  // Sync blueish personal calendar: 1 own default-color class + 1 external invite from boss@partner.org
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 'b1', summary: 'Noa — Calculus', organizer: { email: 'kfir141@gmail.com', self: true }, start: { dateTime: '2026-12-28T15:00:00Z' }, end: { dateTime: '2026-12-28T16:00:00Z' } },
+    { id: 'b2', summary: 'Invited Class', organizer: { email: 'boss@partner.org', self: false }, start: { dateTime: '2026-12-28T17:00:00Z' }, end: { dateTime: '2026-12-28T18:00:00Z' } }
+  ], WIN_START, WIN_END, NOW, { calendarId: 'cal-blue', summary: 'My Calendar', backgroundColor: '#039BE5' });
+
+  // Sync brown third-party calendar: 1 uncolored (default-color) class
+  E.reconcileGoogleCalendarSync(state, 'employer', [
+    { id: 'br1', summary: 'Center Student', start: { dateTime: '2026-12-29T14:00:00Z' }, end: { dateTime: '2026-12-29T15:00:00Z' } }
+  ], WIN_START, WIN_END, NOW, { calendarId: 'cal-brown', summary: 'Partner Math Center', backgroundColor: '#795548' });
+
+  const tracked = E.filterTrackedClasses(state, NOW);
+  assert.equal(tracked.length, 3);
+
+  const ownEv = state.events.find((e) => e.id === 'gcal:cal-blue:b1');
+  const invEv = state.events.find((e) => e.id === 'gcal:cal-blue:b2');
+  const brownEv = state.events.find((e) => e.id === 'gcal:cal-brown:br1');
+
+  assert.equal(E.getColorMeta(ownEv.colorId, state.settings, ownEv).hex, '#039BE5');
+  assert.equal(E.getColorMeta(brownEv.colorId, state.settings, brownEv).hex, '#795548');
+  assert.equal(E.getEffectiveCalendarRole(ownEv, state.settings), 'personal');
+  assert.equal(E.getEffectiveCalendarRole(invEv, state.settings), 'employer');
+  assert.equal(E.getEffectiveCalendarRole(brownEv, state.settings), 'employer');
+
+  const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
+  assert.equal(metrics.byCalendar.personal.projected, 200);
+  assert.equal(metrics.byCalendar.employer.projected, 290); // 145 + 145
+});
+
