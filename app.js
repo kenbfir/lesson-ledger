@@ -1292,7 +1292,7 @@
               });
               return orderedColors.map((c) => {
                 const meta = E.getColorMeta(c.id, s);
-                const cfg = s.personalClassColors[c.id] || { enabled: false, label: c.id === 'default' ? 'Default Color Class' : `${c.name} Math`, rate: s.defaultPrivateRate };
+                const cfg = s.personalClassColors[c.id] || { enabled: false, label: '', rate: 0 };
                 const stat = colorStats.get(c.id);
                 const count = stat ? stat.count : 0;
                 const preview = stat && stat.samples.length ? `Found: ${stat.samples.map((t) => `"${t}"`).join(', ')}` : '';
@@ -1310,10 +1310,10 @@
                     ${preview ? `<div style="font-size:12px; color:var(--ink-muted);" class="truncate">${escapeHtml(preview)}</div>` : ''}
                     ${cfg.enabled ? `
                       <div class="color-rule-inputs">
-                        <input type="text" data-color-label="${c.id}" value="${escapeHtml(cfg.label)}" class="input" style="min-height:36px; font-size:13px;" aria-label="${escapeHtml(meta.name)} label" />
+                        <input type="text" data-color-label="${c.id}" value="${escapeHtml(cfg.label || '')}" placeholder="Label (optional)" class="input" style="min-height:36px; font-size:13px;" aria-label="${escapeHtml(meta.name)} label" />
                         <div class="rate-input-wrap">
                           <span class="rate-unit">₪</span>
-                          <input type="number" min="0" step="5" data-color-rate="${c.id}" value="${cfg.rate}" class="tabular-nums" aria-label="${escapeHtml(meta.name)} hourly rate" />
+                          <input type="number" min="0" step="5" data-color-rate="${c.id}" value="${cfg.rate || ''}" placeholder="0" class="tabular-nums" aria-label="${escapeHtml(meta.name)} hourly rate" />
                           <span class="rate-unit">/h</span>
                         </div>
                       </div>
@@ -1339,7 +1339,7 @@
               </label>
               <label class="field">
                 <span class="field-label">Hourly Rate (₪/hr)</span>
-                <input id="set-emp-rate" type="number" min="0" step="5" value="${s.employerHourlyRate}" class="input tabular-nums" />
+                <input id="set-emp-rate" type="number" min="0" step="5" value="${s.employerHourlyRate || ''}" placeholder="Enter ₪/hr" class="input tabular-nums" />
               </label>
             </div>
             <label class="field">
@@ -1555,11 +1555,10 @@
     main.querySelectorAll('[data-color-toggle]').forEach((cb) => {
       cb.addEventListener('change', () => {
         const cid = cb.dataset.colorToggle;
-        const meta = E.getColorMeta(cid, state.settings);
         const ex = state.settings.personalClassColors[cid] || {
           enabled: false,
-          label: cid === 'default' ? 'Default Color Class' : `${meta.name} Math`,
-          rate: state.settings.defaultPrivateRate
+          label: '',
+          rate: 0
         };
         ex.enabled = cb.checked;
         state.settings.personalClassColors[cid] = ex;

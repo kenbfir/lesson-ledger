@@ -70,7 +70,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 3,
+      schemaVersion: 4,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -86,17 +86,13 @@
         personalCalendarColorHex: '#039BE5',
         employerCalendarName: 'Third-Party Calendar',
         employerCalendarColorHex: '#3F51B5',
-        employerColorId: '9', // Blueberry
-        employerHourlyRate: 135,
-        defaultPrivateRate: 180,
+        employerColorId: '9',
+        employerHourlyRate: 0,
+        defaultPrivateRate: 0,
         googleClientId: '',
         personalGoogleCalendarId: '',
         employerGoogleCalendarId: '',
-        personalClassColors: {
-          '2': { enabled: true, label: '1-on-1 Math', rate: 180 },
-          '7': { enabled: true, label: '5-Unit Bagrut', rate: 220 },
-          '3': { enabled: true, label: 'Small Group', rate: 260 }
-        },
+        personalClassColors: {},
         studentRates: []
       },
       events: [],
@@ -105,20 +101,39 @@
     };
   }
 
-  // Migrates any v1 state and automatically strips legacy mock/sample data
+  const LEGACY_EXAMPLE_COLORS = {
+    '2': { label: '1-on-1 Math', rate: 180 },
+    '7': { label: '5-Unit Bagrut', rate: 220 },
+    '3': { label: 'Small Group', rate: 260 }
+  };
+
+  // Migrates any older state and strips untouched legacy mock/example data while keeping user customizations
   function migrateAndSanitizeState(raw, nowDate = new Date()) {
     const fresh = createCleanState(nowDate);
     if (!raw || typeof raw !== 'object') return fresh;
 
+    const rawSchema = Number(raw.schemaVersion) || 1;
+    const rawColors = (raw.settings && raw.settings.personalClassColors) || {};
+    const cleanedColors = {};
+    for (const [cid, cfg] of Object.entries(rawColors)) {
+      if (!cfg) continue;
+      const legacy = LEGACY_EXAMPLE_COLORS[cid];
+      const isUntouchedExample = rawSchema < 4 && legacy && cfg.label === legacy.label && Number(cfg.rate) === legacy.rate;
+      if (isUntouchedExample) continue;
+      cleanedColors[cid] = cfg;
+    }
+
     const mergedSettings = {
       ...fresh.settings,
       ...(raw.settings || {}),
-      personalClassColors: {
-        ...fresh.settings.personalClassColors,
-        ...((raw.settings && raw.settings.personalClassColors) || {})
-      },
+      personalClassColors: cleanedColors,
       studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : []
     };
+
+    if (rawSchema < 4) {
+      if (Number(mergedSettings.employerHourlyRate) === 135) mergedSettings.employerHourlyRate = 0;
+      if (Number(mergedSettings.defaultPrivateRate) === 180) mergedSettings.defaultPrivateRate = 0;
+    }
 
     // If the user previously had sample demo data from v1, wipe mock events/logs/mock student rates
     if (raw.ui && raw.ui.isSampleData === true) {
@@ -135,7 +150,7 @@
     const changeLog = Array.isArray(raw.changeLog) ? raw.changeLog : [];
 
     return {
-      schemaVersion: 2,
+      schemaVersion: 4,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),
