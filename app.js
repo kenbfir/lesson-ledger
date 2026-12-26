@@ -118,7 +118,8 @@
       availableGoogleCalendars = (data.items || []).map((c) => ({
         id: c.id,
         summary: c.summary || c.id,
-        primary: Boolean(c.primary)
+        primary: Boolean(c.primary),
+        backgroundColor: c.backgroundColor || '#039BE5'
       }));
       if (!state.settings.personalGoogleCalendarId) {
         const primary = availableGoogleCalendars.find((c) => c.primary) || availableGoogleCalendars[0];
@@ -128,6 +129,10 @@
         const secondary = availableGoogleCalendars.find((c) => !c.primary);
         if (secondary) state.settings.employerGoogleCalendarId = secondary.id;
       }
+      const pCal = availableGoogleCalendars.find((c) => c.id === state.settings.personalGoogleCalendarId);
+      if (pCal && pCal.backgroundColor) state.settings.personalCalendarColorHex = pCal.backgroundColor;
+      const eCal = availableGoogleCalendars.find((c) => c.id === state.settings.employerGoogleCalendarId);
+      if (eCal && eCal.backgroundColor) state.settings.employerCalendarColorHex = eCal.backgroundColor;
       saveState();
       render();
       showToast('Google Calendar connected', `Found ${availableGoogleCalendars.length} calendars. Tap Sync to pull your classes.`, 'success');
@@ -879,7 +884,7 @@
 
   function renderClassCard(ev, compact = false) {
     const phase = E.getClassPhase(ev);
-    const color = E.getColorMeta(ev.colorId);
+    const color = E.getColorMeta(ev.colorId, state.settings);
     const price = E.getClassPrice(ev, state.settings);
     const rateInfo = E.getHourlyRateInfo(ev, state.settings);
     const moved = ev.movedHistory && ev.movedHistory.length > 0;
@@ -985,7 +990,7 @@
           ${state.ui.showIgnoredEvents ? `
             <div class="list-divide" style="border-top:1px solid var(--border);">
               ${ignored.map((ev) => {
-                const c = E.getColorMeta(ev.colorId);
+                const c = E.getColorMeta(ev.colorId, state.settings);
                 return `
                   <div style="padding:10px 15px; display:flex; justify-content:space-between; align-items:center; gap:10px; font-size:12px; color:var(--ink-muted);">
                     <div style="display:flex; align-items:center; gap:8px; min-width:0;">
@@ -1262,34 +1267,61 @@
         <section class="card card-pad col-6 form-stack">
           <div>
             <h2 class="card-title">Personal Calendar Class Colors</h2>
-            <p class="card-sub">Only checked colors count as math classes; unchecked colors are ignored.</p>
+            <p class="card-sub">Check every color you use for math classes (including <strong>Calendar Default</strong> if you don't pick a custom event color). Colors with synced events appear first.</p>
           </div>
           <div style="display:flex; flex-direction:column; gap:8px;">
-            ${E.GCAL_COLORS.slice(0, 8).map((c) => {
-              const cfg = s.personalClassColors[c.id] || { enabled: false, label: `${c.name} Math`, rate: s.defaultPrivateRate };
-              return `
-                <div class="color-rule-card">
-                  <div class="color-rule-head">
-                    <label class="color-rule-toggle">
-                      <input type="checkbox" data-color-toggle="${c.id}" ${cfg.enabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
-                      <span class="color-dot" style="background:${c.hex}; margin-top:0;"></span>
-                      <span>${c.name}</span>
-                    </label>
-                    <span class="badge ${cfg.enabled ? 'badge-success' : 'badge-muted'}">${cfg.enabled ? 'Tracked' : 'Ignored'}</span>
-                  </div>
-                  ${cfg.enabled ? `
-                    <div class="color-rule-inputs">
-                      <input type="text" data-color-label="${c.id}" value="${escapeHtml(cfg.label)}" class="input" style="min-height:36px; font-size:13px;" aria-label="${c.name} label" />
-                      <div class="rate-input-wrap">
-                        <span class="rate-unit">₪</span>
-                        <input type="number" min="0" step="5" data-color-rate="${c.id}" value="${cfg.rate}" class="tabular-nums" aria-label="${c.name} hourly rate" />
-                        <span class="rate-unit">/h</span>
-                      </div>
+            ${(() => {
+              const colorStats = new Map();
+              for (const ev of state.events) {
+                if (ev.calendar !== 'personal') continue;
+                const cid = ev.colorId ? String(ev.colorId) : 'default';
+                if (!colorStats.has(cid)) colorStats.set(cid, { count: 0, samples: [] });
+                const st = colorStats.get(cid);
+                st.count++;
+                if (st.samples.length < 2 && ev.title && !st.samples.includes(ev.title)) st.samples.push(ev.title);
+              }
+              const orderedColors = [...E.GCAL_COLORS].sort((a, b) => {
+                const ca = colorStats.get(a.id)?.count || 0;
+                const cb = colorStats.get(b.id)?.count || 0;
+                if (ca > 0 && cb === 0) return -1;
+                if (cb > 0 && ca === 0) return 1;
+                if (cb !== ca) return cb - ca;
+                if (a.id === 'default') return -1;
+                if (b.id === 'default') return 1;
+                return 0;
+              });
+              return orderedColors.map((c) => {
+                const meta = E.getColorMeta(c.id, s);
+                const cfg = s.personalClassColors[c.id] || { enabled: false, label: c.id === 'default' ? 'Default Color Class' : `${c.name} Math`, rate: s.defaultPrivateRate };
+                const stat = colorStats.get(c.id);
+                const count = stat ? stat.count : 0;
+                const preview = stat && stat.samples.length ? `Found: ${stat.samples.map((t) => `"${t}"`).join(', ')}` : '';
+                return `
+                  <div class="color-rule-card">
+                    <div class="color-rule-head">
+                      <label class="color-rule-toggle">
+                        <input type="checkbox" data-color-toggle="${c.id}" ${cfg.enabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
+                        <span style="width:16px; height:16px; border-radius:999px; background:${meta.hex}; display:inline-block; flex-shrink:0; border:1px solid rgba(0,0,0,0.14);"></span>
+                        <span>${escapeHtml(meta.name)}</span>
+                        ${count > 0 ? `<span class="badge badge-info tabular-nums">${count} ${count === 1 ? 'event' : 'events'}</span>` : ''}
+                      </label>
+                      <span class="badge ${cfg.enabled ? 'badge-success' : 'badge-muted'}">${cfg.enabled ? 'Tracked' : 'Ignored'}</span>
                     </div>
-                  ` : ''}
-                </div>
-              `;
-            }).join('')}
+                    ${preview ? `<div style="font-size:12px; color:var(--ink-muted);" class="truncate">${escapeHtml(preview)}</div>` : ''}
+                    ${cfg.enabled ? `
+                      <div class="color-rule-inputs">
+                        <input type="text" data-color-label="${c.id}" value="${escapeHtml(cfg.label)}" class="input" style="min-height:36px; font-size:13px;" aria-label="${escapeHtml(meta.name)} label" />
+                        <div class="rate-input-wrap">
+                          <span class="rate-unit">₪</span>
+                          <input type="number" min="0" step="5" data-color-rate="${c.id}" value="${cfg.rate}" class="tabular-nums" aria-label="${escapeHtml(meta.name)} hourly rate" />
+                          <span class="rate-unit">/h</span>
+                        </div>
+                      </div>
+                    ` : ''}
+                  </div>
+                `;
+              }).join('');
+            })()}
           </div>
         </section>
 
@@ -1500,14 +1532,35 @@
       });
     }
     const selPersonal = main.querySelector('#set-gcal-personal');
-    if (selPersonal) selPersonal.addEventListener('change', () => { state.settings.personalGoogleCalendarId = selPersonal.value; saveState(); });
+    if (selPersonal) {
+      selPersonal.addEventListener('change', () => {
+        state.settings.personalGoogleCalendarId = selPersonal.value;
+        const found = availableGoogleCalendars.find((c) => c.id === selPersonal.value);
+        if (found && found.backgroundColor) state.settings.personalCalendarColorHex = found.backgroundColor;
+        saveState();
+        render();
+      });
+    }
     const selEmployer = main.querySelector('#set-gcal-employer');
-    if (selEmployer) selEmployer.addEventListener('change', () => { state.settings.employerGoogleCalendarId = selEmployer.value; saveState(); });
+    if (selEmployer) {
+      selEmployer.addEventListener('change', () => {
+        state.settings.employerGoogleCalendarId = selEmployer.value;
+        const found = availableGoogleCalendars.find((c) => c.id === selEmployer.value);
+        if (found && found.backgroundColor) state.settings.employerCalendarColorHex = found.backgroundColor;
+        saveState();
+        render();
+      });
+    }
 
     main.querySelectorAll('[data-color-toggle]').forEach((cb) => {
       cb.addEventListener('change', () => {
         const cid = cb.dataset.colorToggle;
-        const ex = state.settings.personalClassColors[cid] || { enabled: false, label: `${E.getColorMeta(cid).name} Math`, rate: state.settings.defaultPrivateRate };
+        const meta = E.getColorMeta(cid, state.settings);
+        const ex = state.settings.personalClassColors[cid] || {
+          enabled: false,
+          label: cid === 'default' ? 'Default Color Class' : `${meta.name} Math`,
+          rate: state.settings.defaultPrivateRate
+        };
         ex.enabled = cb.checked;
         state.settings.personalClassColors[cid] = ex;
         saveState();

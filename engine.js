@@ -7,18 +7,19 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  // Official Google Calendar event color palette
+  // Calendar Default ('default') + Official Google Calendar 11 event colors (IDs 1-11)
   const GCAL_COLORS = [
-    { id: '2',  name: 'Sage',      hex: '#33B679' },
-    { id: '7',  name: 'Peacock',   hex: '#039BE5' },
-    { id: '3',  name: 'Grape',     hex: '#8E24AA' },
-    { id: '9',  name: 'Blueberry', hex: '#3F51B5' },
+    { id: 'default', name: 'Calendar Default', hex: '#039BE5' },
+    { id: '11', name: 'Tomato',    hex: '#D50000' },
     { id: '4',  name: 'Flamingo',  hex: '#E67C73' },
     { id: '6',  name: 'Tangerine', hex: '#F4511E' },
     { id: '5',  name: 'Banana',    hex: '#F6BF26' },
+    { id: '2',  name: 'Sage',      hex: '#33B679' },
     { id: '10', name: 'Basil',     hex: '#0B8043' },
+    { id: '7',  name: 'Peacock',   hex: '#039BE5' },
+    { id: '9',  name: 'Blueberry', hex: '#3F51B5' },
     { id: '1',  name: 'Lavender',  hex: '#7986CB' },
-    { id: '11', name: 'Tomato',    hex: '#D50000' },
+    { id: '3',  name: 'Grape',     hex: '#8E24AA' },
     { id: '8',  name: 'Graphite',  hex: '#616161' }
   ];
 
@@ -55,13 +56,21 @@
     return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
   }
 
-  function getColorMeta(colorId) {
-    return GCAL_COLORS.find((c) => c.id === String(colorId)) || GCAL_COLORS[0];
+  function getColorMeta(colorId, settings) {
+    const id = colorId ? String(colorId) : 'default';
+    if (id === 'default') {
+      return {
+        id: 'default',
+        name: 'Calendar Default',
+        hex: (settings && settings.personalCalendarColorHex) || '#039BE5'
+      };
+    }
+    return GCAL_COLORS.find((c) => c.id === id) || GCAL_COLORS[0];
   }
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -74,7 +83,9 @@
       },
       settings: {
         personalCalendarName: 'My Calendar',
+        personalCalendarColorHex: '#039BE5',
         employerCalendarName: 'Third-Party Calendar',
+        employerCalendarColorHex: '#3F51B5',
         employerColorId: '9', // Blueberry
         employerHourlyRate: 135,
         defaultPrivateRate: 180,
@@ -357,10 +368,10 @@
       const durationMin = Math.max(15, Math.round((endDt.getTime() - startDt.getTime()) / 60000));
       const title = String(item.summary || 'Untitled Class').trim();
       const student = extractStudentName(title);
-      // Personal events with no colorId default to '8' (Graphite / uncolored) so they are NOT accidentally treated as a class color unless user enables Graphite
+      // Personal events with no individual colorId use the calendar's 'default' color (can be toggled on/off in Settings)
       const colorId = calendarRole === 'employer'
         ? String(item.colorId || state.settings.employerColorId)
-        : String(item.colorId || '8');
+        : String(item.colorId || 'default');
 
       const existing = state.events.find((e) => e.id === eventId);
 

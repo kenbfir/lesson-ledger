@@ -159,3 +159,33 @@ test('settleGroupPaymentsInState respects active period filter and settles only 
   assert.equal(empRes.totalILS, 135);
   assert.equal(state.events[2].paymentStatus, 'paid');
 });
+
+test('GCAL_COLORS includes Calendar Default plus all 11 official Google Calendar event colors and supports toggling Calendar Default', () => {
+  const ids = E.GCAL_COLORS.map((c) => c.id);
+  assert.equal(ids.length, 12);
+  assert.ok(ids.includes('default'));
+  for (let i = 1; i <= 11; i++) {
+    assert.ok(ids.includes(String(i)), `Missing Google Calendar colorId ${i}`);
+  }
+
+  const state = E.createCleanState(NOW);
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 'def1', summary: 'Math — Noa', start: { dateTime: '2026-12-27T15:00:00Z' }, end: { dateTime: '2026-12-27T16:00:00Z' } },
+    { id: 'tom1', summary: 'Math — Group', colorId: '11', start: { dateTime: '2026-12-28T15:00:00Z' }, end: { dateTime: '2026-12-28T16:00:00Z' } }
+  ], WIN_START, WIN_END, NOW);
+
+  const defEv = state.events.find((e) => e.id === 'gcal:personal:def1');
+  assert.equal(defEv.colorId, 'default');
+  // By default 'default' and '11' (Tomato) are unchecked (ignored)
+  assert.equal(E.filterTrackedClasses(state, NOW).length, 0);
+
+  // Enable Calendar Default (₪190/hr) and Tomato (₪250/hr) -> both immediately become tracked without re-syncing!
+  state.settings.personalClassColors['default'] = { enabled: true, label: 'Default Color Class', rate: 190 };
+  state.settings.personalClassColors['11'] = { enabled: true, label: 'Tomato Class', rate: 250 };
+
+  const tracked = E.filterTrackedClasses(state, NOW);
+  assert.equal(tracked.length, 2);
+  const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
+  assert.equal(metrics.projectedILS, 440);
+});
+
