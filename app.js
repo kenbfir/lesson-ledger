@@ -1376,9 +1376,12 @@
           </section>
 
           <section class="card card-pad form-stack">
-            <div>
-              <h2 class="card-title">Data &amp; Backup</h2>
-              <p class="card-sub">Export reports or back up your device data.</p>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <div>
+                <h2 class="card-title">Data &amp; Backup</h2>
+                <p class="card-sub">Export reports or back up your device data.</p>
+              </div>
+              <span class="badge badge-muted tabular-nums">v5</span>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button type="button" id="btn-export-csv-settings" class="btn btn-secondary btn-sm">Export CSV</button>
@@ -1736,8 +1739,18 @@
   });
 
   if ('serviceWorker' in navigator) {
+    let reloadingForSw = false;
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !reloadingForSw) {
+        reloadingForSw = true;
+        window.location.reload();
+      }
+    });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js?v=5').then((reg) => {
+        reg.update().catch(() => {});
+      }).catch(() => {});
     });
   }
 

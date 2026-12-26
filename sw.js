@@ -1,10 +1,10 @@
-const CACHE_NAME = 'lessonledger-v4';
+const CACHE_NAME = 'lessonledger-v5';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './engine.js',
-  './app.js',
+  './styles.css?v=5',
+  './engine.js?v=5',
+  './app.js?v=5',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -33,9 +33,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for all same-origin app files so phones always get fresh UI updates immediately, with offline fallback
+  // Network-first with no-cache revalidation so phone PWAs always get the latest version immediately
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: 'no-cache' })
       .then((res) => {
         if (res && res.status === 200) {
           const copy = res.clone();

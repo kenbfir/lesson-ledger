@@ -70,7 +70,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 4,
+      schemaVersion: 5,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -102,9 +102,9 @@
   }
 
   const LEGACY_EXAMPLE_COLORS = {
-    '2': { label: '1-on-1 Math', rate: 180 },
-    '7': { label: '5-Unit Bagrut', rate: 220 },
-    '3': { label: 'Small Group', rate: 260 }
+    '2': { labels: ['1-on-1 Math'], rate: 180 },
+    '7': { labels: ['5-Unit Bagrut', '5-Unit Bagrut Prep'], rate: 220 },
+    '3': { labels: ['Small Group', 'Small Group (2-3)'], rate: 260 }
   };
 
   // Migrates any older state and strips untouched legacy mock/example data while keeping user customizations
@@ -118,7 +118,7 @@
     for (const [cid, cfg] of Object.entries(rawColors)) {
       if (!cfg) continue;
       const legacy = LEGACY_EXAMPLE_COLORS[cid];
-      const isUntouchedExample = rawSchema < 4 && legacy && cfg.label === legacy.label && Number(cfg.rate) === legacy.rate;
+      const isUntouchedExample = rawSchema < 5 && legacy && legacy.labels.includes(cfg.label) && Number(cfg.rate) === legacy.rate;
       if (isUntouchedExample) continue;
       cleanedColors[cid] = cfg;
     }
@@ -130,7 +130,7 @@
       studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : []
     };
 
-    if (rawSchema < 4) {
+    if (rawSchema < 5) {
       if (Number(mergedSettings.employerHourlyRate) === 135) mergedSettings.employerHourlyRate = 0;
       if (Number(mergedSettings.defaultPrivateRate) === 180) mergedSettings.defaultPrivateRate = 0;
     }
@@ -150,7 +150,7 @@
     const changeLog = Array.isArray(raw.changeLog) ? raw.changeLog : [];
 
     return {
-      schemaVersion: 4,
+      schemaVersion: 5,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),

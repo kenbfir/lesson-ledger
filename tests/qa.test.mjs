@@ -30,8 +30,8 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
       personalGoogleCalendarId: 'primary',
       personalClassColors: {
         '2': { enabled: true, label: '1-on-1 Math', rate: 180 }, // untouched example -> stripped
-        '7': { enabled: true, label: '5-Unit Bagrut', rate: 220 }, // untouched example -> stripped
-        '3': { enabled: true, label: 'Small Group', rate: 260 }, // untouched example -> stripped
+        '7': { enabled: true, label: '5-Unit Bagrut Prep', rate: 220 }, // untouched v1 example -> stripped
+        '3': { enabled: true, label: 'Small Group (2-3)', rate: 260 }, // untouched v1 example -> stripped
         'default': { enabled: true, label: 'My Real Classes', rate: 190 } // user customized -> preserved!
       },
       studentRates: [{ id: 'sr-custom', studentName: 'Real Student', rate: 210 }]
@@ -41,7 +41,7 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   };
 
   const clean = E.migrateAndSanitizeState(legacyV2, NOW);
-  assert.equal(clean.schemaVersion, 4);
+  assert.equal(clean.schemaVersion, 5);
   assert.equal(clean.settings.employerHourlyRate, 0);
   assert.equal(clean.settings.defaultPrivateRate, 0);
   assert.equal(clean.settings.googleClientId, 'my-client-id.apps.googleusercontent.com');
