@@ -17,6 +17,8 @@ test('createCleanState starts completely blank with zero mock data, colors, or e
   assert.equal(Object.keys(s.settings.personalClassColors).length, 0);
   assert.equal(s.settings.employerHourlyRate, 0);
   assert.equal(s.settings.defaultPrivateRate, 0);
+  assert.equal(s.settings.ignoredStudents.length, 0);
+  assert.equal(s.schemaVersion, 7);
 });
 
 test('migrateAndSanitizeState strips legacy sample data and untouched example colors/rates while preserving user customizations', () => {
@@ -41,7 +43,7 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   };
 
   const clean = E.migrateAndSanitizeState(legacyV2, NOW);
-  assert.equal(clean.schemaVersion, 6);
+  assert.equal(clean.schemaVersion, 7);
   assert.equal(clean.settings.employerHourlyRate, 0);
   assert.equal(clean.settings.defaultPrivateRate, 0);
   assert.equal(clean.settings.googleClientId, 'my-client-id.apps.googleusercontent.com');
@@ -51,48 +53,99 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   assert.equal(clean.settings.studentRates.length, 1);
 });
 
-test('Google Calendar sync filters personal calendar by colorId and tracks employer calendar at fixed rate', () => {
+test('Personal calendar tracks ALL timed events by student regardless of color; employer calendar at fixed rate', () => {
   const state = E.createCleanState(NOW);
   state.settings.employerHourlyRate = 140;
-  state.settings.personalClassColors = {
-    '2': { enabled: true, label: 'Private', rate: 180 },
-    '7': { enabled: true, label: 'Advanced', rate: 220 }
-  };
-  state.settings.studentRates.push({ id: 'sr-a', studentName: 'Roni', rate: 200 });
+  E.upsertStudentRate(state.settings, 'Roni', 200);
+  E.upsertStudentRate(state.settings, 'Gal', 220);
 
   const personalItems = [
-    { id: 'p1', summary: 'Roni — Algebra', colorId: '2', start: { dateTime: '2026-12-22T15:00:00Z' }, end: { dateTime: '2026-12-22T16:30:00Z' } }, // 90m @ ₪200/hr override = ₪300
-    { id: 'p2', summary: 'Gal — Bagrut Prep', colorId: '7', start: { dateTime: '2026-12-27T15:00:00Z' }, end: { dateTime: '2026-12-27T16:00:00Z' } }, // 60m @ ₪220/hr = ₪220
-    { id: 'p3', summary: 'Dentist', start: { dateTime: '2026-12-27T09:00:00Z' }, end: { dateTime: '2026-12-27T10:00:00Z' } }, // default color -> ignored
-    { id: 'p4', summary: 'Gym', colorId: '5', start: { dateTime: '2026-12-27T07:00:00Z' }, end: { dateTime: '2026-12-27T08:00:00Z' } }, // Banana -> ignored
+    { id: 'p1', summary: 'Roni — Algebra', colorId: '2', start: { dateTime: '2026-12-22T15:00:00Z' }, end: { dateTime: '2026-12-22T16:30:00Z' } }, // 90m @ 200 = 300
+    { id: 'p2', summary: 'Gal - Bagrut Prep', colorId: '7', start: { dateTime: '2026-12-27T15:00:00Z' }, end: { dateTime: '2026-12-27T16:00:00Z' } }, // 60m @ 220
+    { id: 'p3', summary: 'Gal', start: { dateTime: '2026-12-24T15:00:00Z' }, end: { dateTime: '2026-12-24T16:00:00Z' } }, // default color, same student -> 220
+    { id: 'p4', summary: 'Dentist', colorId: '5', start: { dateTime: '2026-12-27T07:00:00Z' }, end: { dateTime: '2026-12-27T08:00:00Z' } },
     { id: 'p5', summary: 'Holiday', start: { date: '2026-12-25' }, end: { date: '2026-12-26' } } // all-day -> skipped
   ];
-
   const r1 = E.reconcileGoogleCalendarSync(state, 'personal', personalItems, WIN_START, WIN_END, NOW);
-  assert.equal(r1.addedTracked, 2);
-  assert.equal(r1.ignoredPersonal, 2);
+  assert.equal(r1.addedTracked, 4);
+  assert.equal(r1.ignoredPersonal, 0);
 
-  const employerItems = [
+  // Dentist has no rate -> flagged as needing a rate
+  const needing = E.getStudentsNeedingRate(state).map((x) => x.studentName);
+  assert.deepEqual(needing, ['Dentist']);
+
+  // Mark Dentist as "Not a class"
+  E.setStudentIgnored(state.settings, 'Dentist', true);
+  assert.equal(E.getStudentsNeedingRate(state).length, 0);
+  assert.equal(E.filterIgnoredPersonalEvents(state, NOW).length, 1);
+
+  E.reconcileGoogleCalendarSync(state, 'employer', [
     { id: 'e1', summary: 'Student Center A', start: { dateTime: '2026-12-23T13:00:00Z' }, end: { dateTime: '2026-12-23T13:45:00Z' } }
-  ];
-  const r2 = E.reconcileGoogleCalendarSync(state, 'employer', employerItems, WIN_START, WIN_END, NOW);
-  assert.equal(r2.addedTracked, 1);
+  ], WIN_START, WIN_END, NOW);
 
   const tracked = E.filterTrackedClasses(state, NOW);
-  const ignored = E.filterIgnoredPersonalEvents(state, NOW);
-  assert.equal(tracked.length, 3);
-  assert.equal(ignored.length, 2);
-
+  assert.equal(tracked.length, 4);
   const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
-  assert.equal(metrics.earnedILS, 405);
-  assert.equal(metrics.unpaidILS, 405);
+  assert.equal(metrics.earnedILS, 300 + 220 + 105);
   assert.equal(metrics.projectedILS, 220);
-  assert.equal(metrics.lostILS, 0);
+
+  const students = E.getDetectedStudents(state, NOW);
+  const gal = students.find((x) => x.studentName === 'Gal');
+  assert.equal(gal.classCount, 2);
+  assert.equal(gal.customRate, 220);
+  assert.equal(students.find((x) => x.studentName === 'Dentist').ignored, true);
+  // employer students are not listed (they use the fixed rate)
+  assert.ok(!students.some((x) => x.studentName === 'Student Center A'));
+});
+
+test('Editing one student rate updates all of that student\'s classes (past, upcoming, canceled lost); exact name matching', () => {
+  const state = E.createCleanState(NOW);
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 'd1', summary: 'Dan — Calculus', start: { dateTime: '2026-12-20T15:00:00Z' }, end: { dateTime: '2026-12-20T16:00:00Z' } },
+    { id: 'd2', summary: 'Dan', start: { dateTime: '2026-12-29T15:00:00Z' }, end: { dateTime: '2026-12-29T16:30:00Z' } },
+    { id: 'd3', summary: 'Dan — Algebra', start: { dateTime: '2026-12-30T15:00:00Z' }, end: { dateTime: '2026-12-30T16:00:00Z' } },
+    { id: 'x1', summary: 'Daniel', start: { dateTime: '2026-12-21T15:00:00Z' }, end: { dateTime: '2026-12-21T16:00:00Z' } }
+  ], WIN_START, WIN_END, NOW);
+
+  // No rates -> everything ₪0 and both need a rate
+  let m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.earnedILS, 0);
+  assert.equal(E.getStudentsNeedingRate(state).length, 2);
+
+  E.upsertStudentRate(state.settings, 'Dan', 150);
+  // d3 deleted from calendar -> canceled, counted as lost
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 'd1', summary: 'Dan — Calculus', start: { dateTime: '2026-12-20T15:00:00Z' }, end: { dateTime: '2026-12-20T16:00:00Z' } },
+    { id: 'd2', summary: 'Dan', start: { dateTime: '2026-12-29T15:00:00Z' }, end: { dateTime: '2026-12-29T16:30:00Z' } },
+    { id: 'x1', summary: 'Daniel', start: { dateTime: '2026-12-21T15:00:00Z' }, end: { dateTime: '2026-12-21T16:00:00Z' } }
+  ], WIN_START, WIN_END, NOW);
+
+  m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.earnedILS, 150);     // Dan past; Daniel still ₪0 (no prefix bleed)
+  assert.equal(m.projectedILS, 225);  // 90m @ 150
+  assert.equal(m.lostILS, 150);
+
+  E.upsertStudentRate(state.settings, 'dan', 200); // case-insensitive update, no duplicate
+  assert.equal(state.settings.studentRates.length, 1);
+  m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.earnedILS, 200);
+  assert.equal(m.projectedILS, 300);
+  assert.equal(m.lostILS, 200);
+
+  E.upsertStudentRate(state.settings, 'Dan', null); // remove
+  assert.equal(state.settings.studentRates.length, 0);
+
+  // Fallback rate applies when set
+  state.settings.defaultPrivateRate = 100;
+  assert.equal(E.getStudentsNeedingRate(state).length, 0);
+  m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.earnedILS, 200); // Dan 100 + Daniel 100
 });
 
 test('Google Calendar sync detects moved/rescheduled class, duration changes, deletions, and restorations while preserving payments', () => {
   const state = E.createCleanState(NOW);
-  state.settings.personalClassColors = { '2': { enabled: true, label: 'Private', rate: 180 } };
+  E.upsertStudentRate(state.settings, 'Dana', 180);
+  E.upsertStudentRate(state.settings, 'Eli', 180);
 
   E.reconcileGoogleCalendarSync(state, 'personal', [
     { id: 'm1', summary: 'Dana — Calculus', colorId: '2', start: { dateTime: '2026-12-28T15:00:00Z' }, end: { dateTime: '2026-12-28T16:00:00Z' } },
@@ -133,7 +186,7 @@ test('Google Calendar sync detects moved/rescheduled class, duration changes, de
 test('settleGroupPaymentsInState respects active period filter and settles only matching unpaid completed classes', () => {
   const state = E.createCleanState(NOW);
   state.ui.period = 'week';
-  state.settings.personalClassColors = { '2': { enabled: true, label: 'Math', rate: 180 } };
+  E.upsertStudentRate(state.settings, 'Omer', 180);
   state.settings.employerHourlyRate = 135;
 
   state.events = [
@@ -152,49 +205,20 @@ test('settleGroupPaymentsInState respects active period filter and settles only 
   assert.equal(empRes.totalILS, 135);
 });
 
-test('GCAL_COLORS includes Calendar Default plus all 11 official Google Calendar event colors and supports toggling Calendar Default', () => {
-  const ids = E.GCAL_COLORS.map((c) => c.id);
-  assert.equal(ids.length, 12);
-  assert.ok(ids.includes('default'));
-  for (let i = 1; i <= 11; i++) {
-    assert.ok(ids.includes(String(i)), `Missing Google Calendar colorId ${i}`);
-  }
-
-  const state = E.createCleanState(NOW);
-  E.reconcileGoogleCalendarSync(state, 'personal', [
-    { id: 'def1', summary: 'Math — Noa', start: { dateTime: '2026-12-27T15:00:00Z' }, end: { dateTime: '2026-12-27T16:00:00Z' } },
-    { id: 'tom1', summary: 'Math — Group', colorId: '11', start: { dateTime: '2026-12-28T15:00:00Z' }, end: { dateTime: '2026-12-28T16:00:00Z' } }
-  ], WIN_START, WIN_END, NOW);
-
-  const defEv = state.events.find((e) => e.id === 'gcal:personal:def1');
-  assert.equal(defEv.colorId, 'default');
-  assert.equal(E.filterTrackedClasses(state, NOW).length, 0);
-
-  state.settings.personalClassColors['default'] = { enabled: true, label: '', rate: 190 };
-  state.settings.personalClassColors['11'] = { enabled: true, label: '', rate: 250 };
-
-  const tracked = E.filterTrackedClasses(state, NOW);
-  assert.equal(tracked.length, 2);
-  const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
-  assert.equal(metrics.projectedILS, 440);
-});
-
-test('Separates two calendars with two different default colors (blueish personal vs brown third-party) and external organizer invites', () => {
+test('Separates two calendars (blueish personal by student vs brown third-party fixed rate) and external organizer invites', () => {
   const state = E.createCleanState(NOW);
   state.settings.calendarConfigs = {
     'cal-blue': { id: 'cal-blue', summary: 'My Calendar', backgroundColor: '#039BE5', primary: true, mode: 'personal', hourlyRate: 0 },
     'cal-brown': { id: 'cal-brown', summary: 'Partner Math Center', backgroundColor: '#795548', primary: false, mode: 'employer', hourlyRate: 145 }
   };
-  state.settings.personalClassColors['default'] = { enabled: true, label: 'Private', rate: 200 };
+  E.upsertStudentRate(state.settings, 'Noa', 200);
   state.settings.organizerRates['boss@partner.org'] = { enabled: true, label: 'Partner Invite', rate: 145, asEmployer: true };
 
-  // Sync blueish personal calendar: 1 own default-color class + 1 external invite from boss@partner.org
   E.reconcileGoogleCalendarSync(state, 'personal', [
     { id: 'b1', summary: 'Noa — Calculus', organizer: { email: 'kfir141@gmail.com', self: true }, start: { dateTime: '2026-12-28T15:00:00Z' }, end: { dateTime: '2026-12-28T16:00:00Z' } },
     { id: 'b2', summary: 'Invited Class', organizer: { email: 'boss@partner.org', self: false }, start: { dateTime: '2026-12-28T17:00:00Z' }, end: { dateTime: '2026-12-28T18:00:00Z' } }
   ], WIN_START, WIN_END, NOW, { calendarId: 'cal-blue', summary: 'My Calendar', backgroundColor: '#039BE5' });
 
-  // Sync brown third-party calendar: 1 uncolored (default-color) class
   E.reconcileGoogleCalendarSync(state, 'employer', [
     { id: 'br1', summary: 'Center Student', start: { dateTime: '2026-12-29T14:00:00Z' }, end: { dateTime: '2026-12-29T15:00:00Z' } }
   ], WIN_START, WIN_END, NOW, { calendarId: 'cal-brown', summary: 'Partner Math Center', backgroundColor: '#795548' });
@@ -214,6 +238,11 @@ test('Separates two calendars with two different default colors (blueish persona
 
   const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
   assert.equal(metrics.byCalendar.personal.projected, 200);
-  assert.equal(metrics.byCalendar.employer.projected, 290); // 145 + 145
-});
+  assert.equal(metrics.byCalendar.employer.projected, 290);
+  // Only the real personal student is listed in Students & Rates
+  assert.deepEqual(E.getDetectedStudents(state, NOW).map((x) => x.studentName), ['Noa']);
 
+  // Ignoring a calendar hides its events entirely
+  state.settings.calendarConfigs['cal-brown'].mode = 'ignore';
+  assert.equal(E.filterTrackedClasses(state, NOW).length, 2);
+});

@@ -623,35 +623,19 @@
             </select>
           </label>
         </div>
-        <label id="add-color-wrap" class="field">
-          <span class="field-label">Event Color</span>
-          <select name="colorId" class="select">
-            ${E.GCAL_COLORS.map((c) => {
-              const cfg = state.settings.personalClassColors[c.id];
-              const tag = cfg && cfg.enabled ? `${cfg.label} (${E.formatILS(cfg.rate)}/hr)` : 'Personal (ignored)';
-              return `<option value="${c.id}" ${c.id === '2' ? 'selected' : ''}>${c.name} — ${tag}</option>`;
-            }).join('')}
-          </select>
-        </label>
         <div class="modal-foot">
           <button type="button" data-close-modal class="btn btn-ghost btn-sm">Cancel</button>
           <button type="submit" class="btn btn-primary btn-sm">Add Class</button>
         </div>
       </form>
     `, (root) => {
-      const calSel = root.querySelector('#add-cal-select');
-      const colorWrap = root.querySelector('#add-color-wrap');
-      const syncVis = () => { colorWrap.style.display = calSel.value === 'personal' ? 'flex' : 'none'; };
-      calSel.addEventListener('change', syncVis);
-      syncVis();
-
       root.querySelector('#add-event-form').addEventListener('submit', (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
         const cal = fd.get('calendar');
         const student = String(fd.get('student') || '').trim();
         const topic = String(fd.get('topic') || '').trim();
-        const colorId = cal === 'employer' ? state.settings.employerColorId : fd.get('colorId');
+        const colorId = cal === 'employer' ? state.settings.employerColorId : 'default';
         const newEv = {
           id: 'ev-' + Date.now(),
           source: 'local',
@@ -685,7 +669,7 @@
           });
           showToast(`Added: ${newEv.student}`, `${E.formatShortDate(newEv.date)} · ${E.formatILS(price)}`, 'success');
         } else {
-          showToast(`Ignored personal event`, `Color "${E.getColorMeta(colorId).name}" is not tracked as a class`, 'info');
+          showToast(`Added to "Not a class" list`, `${newEv.student} is marked as not a class in Settings → Students & Rates`, 'info');
         }
         saveState();
         render();
@@ -697,14 +681,14 @@
   // ---- Export & Backup ----
   function exportCSV() {
     const classes = E.filterTrackedClasses(state);
-    const headers = ['Date', 'Start', 'End', 'Duration (min)', 'Calendar', 'Color', 'Student', 'Title', 'Hourly Rate (ILS)', 'Amount (ILS)', 'Status', 'Payment Status', 'Payment Method', 'Paid Date', 'Cancel Reason'];
+    const headers = ['Date', 'Start', 'End', 'Duration (min)', 'Calendar', 'Google Calendar', 'Student', 'Title', 'Hourly Rate (ILS)', 'Amount (ILS)', 'Status', 'Payment Status', 'Payment Method', 'Paid Date', 'Cancel Reason'];
     const rows = classes.map((ev) => {
       const { rate } = E.getHourlyRateInfo(ev, state.settings);
       const price = E.getClassPrice(ev, state.settings);
       return [
         ev.date, ev.startTime, E.addMinutesToTime(ev.startTime, ev.durationMin), ev.durationMin,
         ev.calendar === 'employer' ? state.settings.employerCalendarName : state.settings.personalCalendarName,
-        E.getColorMeta(ev.colorId).name, ev.student, ev.title, rate,
+        ev.calendarName || '', ev.student, ev.title, rate,
         ev.status === 'canceled' && ev.excludeFromLost ? 0 : price,
         E.getClassPhase(ev), ev.paymentStatus, ev.paymentMethod || '', ev.paidAt || '', ev.cancelReason || ''
       ].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
@@ -815,6 +799,7 @@
     const recentChanges = state.changeLog.slice(0, 4);
 
     return `
+      ${renderNeedsRateBanner()}
       <section class="kpi-grid" aria-label="Income overview">
         <div class="kpi-card">
           <div class="kpi-label"><span>Earned</span></div>
@@ -911,6 +896,60 @@
     `;
   }
 
+  function renderNeedsRateBanner() {
+    const missing = E.getStudentsNeedingRate(state);
+    if (!missing.length) return '';
+    const names = missing.slice(0, 4).map((m) => escapeHtml(m.studentName)).join(', ') + (missing.length > 4 ? ` +${missing.length - 4} more` : '');
+    return `
+      <section class="card card-pad" style="border-color:var(--warning); display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong style="font-size:14px;">${missing.length} ${missing.length === 1 ? 'student needs' : 'students need'} a rate</strong>
+          <button type="button" data-jump-tab="settings" class="btn btn-primary btn-sm">Set rates</button>
+        </div>
+        <div style="font-size:12px; color:var(--ink-muted);">${names} — their classes count as ₪0 until you set a ₪/hr. Not a class? Mark it in Settings → Students &amp; Rates.</div>
+      </section>
+    `;
+  }
+
+  function openStudentRateModal(ev) {
+    const name = String(ev.student || ev.title || '').trim();
+    const key = name.toLowerCase();
+    const current = (state.settings.studentRates || []).find((r) => String(r.studentName || '').trim().toLowerCase() === key);
+    const count = state.events.filter((e) => E.getStudentKey(e) === key).length;
+    openModal(`Rate for ${name}`, `
+      <form id="student-rate-form" class="form-stack">
+        <p style="font-size:13px; color:var(--ink-muted); margin:0;">Applies to all ${count} ${count === 1 ? 'class' : 'classes'} of this student — past, upcoming and canceled.</p>
+        <label class="field">
+          <span class="field-label">Hourly rate (₪/hr)</span>
+          <input name="rate" type="number" min="0" step="5" inputmode="decimal" class="input" value="${current ? Number(current.rate) : ''}" placeholder="e.g., 180" required />
+        </label>
+        <div class="modal-foot">
+          <button type="button" data-not-class class="btn btn-danger-ghost btn-sm">Not a class</button>
+          <button type="button" data-close-modal class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </form>
+    `, (root) => {
+      const inp = root.querySelector('input[name="rate"]');
+      setTimeout(() => inp.focus(), 50);
+      root.querySelector('#student-rate-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        E.upsertStudentRate(state.settings, name, inp.value);
+        saveState();
+        render();
+        closeModal();
+        showToast(`${name}: ${E.formatILS(Number(inp.value) || 0)}/hr`, `Applied to ${count} ${count === 1 ? 'class' : 'classes'}`, 'success');
+      });
+      root.querySelector('[data-not-class]').addEventListener('click', () => {
+        E.setStudentIgnored(state.settings, name, true);
+        saveState();
+        render();
+        closeModal();
+        showToast(`"${name}" hidden`, 'Marked as not a class. Undo in Settings → Students & Rates', 'info');
+      });
+    });
+  }
+
   function renderClassCard(ev, compact = false) {
     const phase = E.getClassPhase(ev);
     const color = E.getColorMeta(ev.colorId, state.settings, ev);
@@ -944,12 +983,15 @@
               <div class="row-title ${phase === 'canceled' ? 'canceled' : ''}">${escapeHtml(ev.title)}</div>
               <div class="row-meta tabular-nums">
                 <span>${E.formatShortDate(ev.date)} · ${ev.startTime}–${E.addMinutesToTime(ev.startTime, ev.durationMin)} (${ev.durationMin}m)</span>
-                ${!compact ? `<span>${E.formatILS(rateInfo.rate)}/hr</span>` : ''}
+                ${!compact && effectiveRole !== 'personal' ? `<span>${E.formatILS(rateInfo.rate)}/hr</span>` : ''}
               </div>
               <div class="row-badges">
                 ${statusBadge}
                 <span class="badge ${effectiveRole === 'employer' ? 'badge-info' : 'badge-muted'}">${escapeHtml(calLabel)}</span>
                 ${moved ? `<span class="badge badge-info">Moved</span>` : ''}
+                ${effectiveRole === 'personal' && !E.getHourlyRateInfo(ev, state.settings).source.startsWith('Invited')
+                  ? `<button type="button" data-action="edit-student-rate" data-id="${ev.id}" class="badge badge-btn ${rateInfo.needsRate ? 'badge-warning' : 'badge-muted'}" title="Edit rate for all of ${escapeHtml(ev.student || ev.title)}'s classes">${rateInfo.needsRate ? 'Set rate' : E.formatILS(rateInfo.rate) + '/hr'} ✎</button>`
+                  : ''}
               </div>
               ${lastMove ? `<div style="font-size:12px; color:var(--info); margin-top:4px;">${E.formatShortDate(lastMove.fromDate)} ${lastMove.fromTime} → ${E.formatShortDate(lastMove.toDate)} ${lastMove.toTime}</div>` : ''}
               ${phase === 'canceled' && ev.cancelReason ? `<div style="font-size:12px; color:var(--error); margin-top:4px;">${escapeHtml(ev.cancelReason)}</div>` : ''}
@@ -994,6 +1036,7 @@
     const ignored = E.filterIgnoredPersonalEvents(state);
 
     return `
+      ${renderNeedsRateBanner()}
       <section class="card" style="overflow:hidden;">
         <div class="card-pad" style="border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:10px;">
           <input id="class-search-input" type="search" value="${escapeHtml(state.ui.classSearch)}" placeholder="Search student or topic..." class="input" />
@@ -1015,7 +1058,7 @@
       ${ignored.length > 0 ? `
         <section class="card" style="overflow:hidden;">
           <button type="button" id="toggle-ignored-btn" style="width:100%; background:none; border:none; color:inherit; font:inherit; padding:13px 15px; display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer; text-align:left;">
-            <span style="font-size:12px;"><strong>Ignored Personal Events (${ignored.length})</strong></span>
+            <span style="font-size:12px;"><strong>Not a class (${ignored.length})</strong></span>
             <span style="font-size:12px; color:var(--ink-muted);">${state.ui.showIgnoredEvents ? 'Hide ▲' : 'Show ▼'}</span>
           </button>
           ${state.ui.showIgnoredEvents ? `
@@ -1028,7 +1071,10 @@
                       <span class="color-dot" style="background:${c.hex}; margin-top:0;"></span>
                       <span class="truncate">${escapeHtml(ev.title)}</span>
                     </div>
-                    <span class="tabular-nums" style="flex-shrink:0;">${E.formatShortDate(ev.date)}</span>
+                    <span style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                      <span class="tabular-nums">${E.formatShortDate(ev.date)}</span>
+                      <button type="button" data-action="track-student" data-id="${ev.id}" class="btn btn-ghost btn-xs">Track</button>
+                    </span>
                   </div>
                 `;
               }).join('')}
@@ -1294,13 +1340,13 @@
                         </div>
                       </div>
                       <span class="badge ${cal.mode === 'employer' ? 'badge-info' : cal.mode === 'personal' ? 'badge-success' : 'badge-muted'}">
-                        ${cal.mode === 'employer' ? 'Fixed Rate' : cal.mode === 'personal' ? 'By Color' : 'Ignored'}
+                        ${cal.mode === 'employer' ? 'Fixed Rate' : cal.mode === 'personal' ? 'By Student' : 'Ignored'}
                       </span>
                     </div>
                     <div class="color-rule-inputs" style="${cal.mode === 'employer' ? '' : 'grid-template-columns:1fr;'}">
                       <select data-cal-mode="${escapeHtml(cal.id)}" class="select" style="min-height:36px; font-size:13px;" aria-label="Role for ${escapeHtml(cal.summary)}">
                         <option value="ignore" ${cal.mode === 'ignore' ? 'selected' : ''}>Ignore this calendar</option>
-                        <option value="personal" ${cal.mode === 'personal' ? 'selected' : ''}>Personal (filter by event color)</option>
+                        <option value="personal" ${cal.mode === 'personal' ? 'selected' : ''}>Personal (track by student)</option>
                         <option value="employer" ${cal.mode === 'employer' ? 'selected' : ''}>Third-Party / Fixed Rate (all events)</option>
                       </select>
                       ${cal.mode === 'employer' ? `
@@ -1366,75 +1412,64 @@
         })()}
       </section>
 
-      <div class="two-col">
-        <!-- Personal Calendar Color Rules -->
-        <section class="card card-pad col-6 form-stack">
-          <div>
-            <h2 class="card-title">Personal Calendar Class Colors</h2>
-            <p class="card-sub">Check every color you use for math classes (including <strong>Calendar Default</strong> if you don't pick a custom event color). Colors with synced events appear first.</p>
-          </div>
-          <div style="display:flex; flex-direction:column; gap:8px;">
-            ${(() => {
-              const colorStats = new Map();
-              for (const ev of state.events) {
-                if (ev.calendar !== 'personal') continue;
-                const cid = ev.colorId ? String(ev.colorId) : 'default';
-                if (!colorStats.has(cid)) colorStats.set(cid, { count: 0, samples: [] });
-                const st = colorStats.get(cid);
-                st.count++;
-                if (st.samples.length < 2 && ev.title && !st.samples.includes(ev.title)) st.samples.push(ev.title);
-              }
-              const orderedColors = [...E.GCAL_COLORS].sort((a, b) => {
-                const ca = colorStats.get(a.id)?.count || 0;
-                const cb = colorStats.get(b.id)?.count || 0;
-                if (ca > 0 && cb === 0) return -1;
-                if (cb > 0 && ca === 0) return 1;
-                if (cb !== ca) return cb - ca;
-                if (a.id === 'default') return -1;
-                if (b.id === 'default') return 1;
-                return 0;
-              });
-              return orderedColors.map((c) => {
-                const meta = E.getColorMeta(c.id, s);
-                const cfg = s.personalClassColors[c.id] || { enabled: false, label: '', rate: 0 };
-                const stat = colorStats.get(c.id);
-                const count = stat ? stat.count : 0;
-                const preview = stat && stat.samples.length ? `Found: ${stat.samples.map((t) => `"${t}"`).join(', ')}` : '';
-                return `
-                  <div class="color-rule-card">
-                    <div class="color-rule-head">
-                      <label class="color-rule-toggle">
-                        <input type="checkbox" data-color-toggle="${c.id}" ${cfg.enabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
-                        <span style="width:16px; height:16px; border-radius:999px; background:${meta.hex}; display:inline-block; flex-shrink:0; border:1px solid rgba(0,0,0,0.14);"></span>
-                        <span>${escapeHtml(meta.name)}</span>
-                        ${count > 0 ? `<span class="badge badge-info tabular-nums">${count} ${count === 1 ? 'event' : 'events'}</span>` : ''}
-                      </label>
-                      <span class="badge ${cfg.enabled ? 'badge-success' : 'badge-muted'}">${cfg.enabled ? 'Tracked' : 'Ignored'}</span>
-                    </div>
-                    ${preview ? `<div style="font-size:12px; color:var(--ink-muted);" class="truncate">${escapeHtml(preview)}</div>` : ''}
-                    ${cfg.enabled ? `
-                      <div class="color-rule-inputs">
-                        <input type="text" data-color-label="${c.id}" value="${escapeHtml(cfg.label || '')}" placeholder="Label (optional)" class="input" style="min-height:36px; font-size:13px;" aria-label="${escapeHtml(meta.name)} label" />
-                        <div class="rate-input-wrap">
-                          <span class="rate-unit">₪</span>
-                          <input type="number" min="0" step="5" data-color-rate="${c.id}" value="${cfg.rate || ''}" placeholder="0" class="tabular-nums" aria-label="${escapeHtml(meta.name)} hourly rate" />
-                          <span class="rate-unit">/h</span>
-                        </div>
+      <!-- Students & Rates (one editable rate per student, applied to all their classes) -->
+      <section class="card card-pad form-stack" id="students-rates-card">
+        <div>
+          <h2 class="card-title">Students &amp; Rates</h2>
+          <p class="card-sub">Every event in your personal calendar is grouped by student name (the event title). Set each student's ₪/hr once — it applies to all of their classes. Mark non-class events (e.g. "Dentist") as <strong>Not a class</strong>.</p>
+        </div>
+        ${(() => {
+          const students = E.getDetectedStudents(state);
+          const active = students.filter((st) => !st.ignored);
+          const hidden = students.filter((st) => st.ignored);
+          if (students.length === 0) {
+            return `<div class="subtle-box" style="font-size:12px; color:var(--ink-muted);">No students yet. Connect Google Calendar and tap Sync — your students will appear here automatically.</div>`;
+          }
+          const row = (st) => `
+            <div class="color-rule-card" ${!st.ignored && st.customRate === null && st.classCount > 0 && !(Number(s.defaultPrivateRate) > 0) ? 'style="border-color:var(--warning);"' : ''}>
+              <div class="color-rule-head">
+                <div class="min-w-0">
+                  <div style="font-weight:600; font-size:14px;" class="truncate">${escapeHtml(st.studentName)}</div>
+                  <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${st.classCount} ${st.classCount === 1 ? 'class' : 'classes'}${st.upcomingCount ? ` · ${st.upcomingCount} upcoming` : ''}</div>
+                </div>
+                ${st.ignored
+                  ? `<button type="button" data-student-ignore="${escapeHtml(st.studentName)}" data-ignore-value="0" class="btn btn-secondary btn-xs">Track</button>`
+                  : `<div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                      <div class="rate-input-wrap" style="width:118px;">
+                        <span class="rate-unit">₪</span>
+                        <input type="number" min="0" step="5" inputmode="decimal" data-student-rate="${escapeHtml(st.studentName)}" value="${st.customRate !== null ? st.customRate : ''}" placeholder="${Number(s.defaultPrivateRate) > 0 ? s.defaultPrivateRate : 'rate'}" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(st.studentName)}" />
+                        <span class="rate-unit">/h</span>
                       </div>
-                    ` : ''}
-                  </div>
-                `;
-              }).join('');
-            })()}
-          </div>
-        </section>
+                      <button type="button" data-student-ignore="${escapeHtml(st.studentName)}" data-ignore-value="1" class="btn btn-ghost btn-xs" title="Not a class" aria-label="Mark ${escapeHtml(st.studentName)} as not a class">✕</button>
+                    </div>`}
+              </div>
+            </div>`;
+          return `
+            <div style="display:flex; flex-direction:column; gap:8px;">${active.map(row).join('')}</div>
+            ${hidden.length ? `
+              <details style="font-size:12px;">
+                <summary style="cursor:pointer; color:var(--ink-muted); padding:6px 0;">Not a class (${hidden.length})</summary>
+                <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">${hidden.map(row).join('')}</div>
+              </details>` : ''}
+          `;
+        })()}
+        <form id="add-student-rate-form" class="form-grid-3">
+          <input name="studentName" type="text" required placeholder="Add student manually" class="input" />
+          <input name="rate" type="number" min="0" step="5" required placeholder="₪/hr" class="input tabular-nums" />
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </form>
+        <label class="field">
+          <span class="field-label">Fallback rate for students without a rate (optional, ₪/hr)</span>
+          <input id="set-default-rate" type="number" min="0" step="5" value="${s.defaultPrivateRate || ''}" placeholder="Leave empty to require a rate per student" class="input tabular-nums" />
+        </label>
+      </section>
 
-        <!-- Third-Party + Student Rates + Backup -->
-        <div class="col-6" style="display:flex; flex-direction:column; gap:14px;">
+      <div class="two-col">
+        <div class="col-12" style="display:flex; flex-direction:column; gap:14px;">
           <section class="card card-pad form-stack">
             <div>
               <h2 class="card-title">Third-Party / Employer Rate</h2>
-              <p class="card-sub">Fixed hourly rate applied to all third-party calendar classes.</p>
+              <p class="card-sub">Fixed hourly rate for calendars set to "Third-Party / Fixed Rate" (unless that calendar has its own rate above).</p>
             </div>
             <div class="form-grid-2">
               <label class="field">
@@ -1446,37 +1481,6 @@
                 <input id="set-emp-rate" type="number" min="0" step="5" value="${s.employerHourlyRate || ''}" placeholder="Enter ₪/hr" class="input tabular-nums" />
               </label>
             </div>
-            <label class="field">
-              <span class="field-label">Event Color</span>
-              <select id="set-emp-color" class="select">
-                ${E.GCAL_COLORS.map((c) => `<option value="${c.id}" ${c.id === s.employerColorId ? 'selected' : ''}>${c.name}</option>`).join('')}
-              </select>
-            </label>
-          </section>
-
-          <section class="card card-pad form-stack">
-            <div>
-              <h2 class="card-title">Student-Specific Rates</h2>
-              <p class="card-sub">Override the color rate for specific private students.</p>
-            </div>
-            ${(s.studentRates || []).length > 0 ? `
-              <div style="display:flex; flex-direction:column; gap:6px;">
-                ${s.studentRates.map((r) => `
-                  <div class="subtle-box" style="display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:13px;">
-                    <strong class="truncate">${escapeHtml(r.studentName)}</strong>
-                    <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
-                      <strong class="tabular-nums">${E.formatILS(r.rate)}/hr</strong>
-                      <button type="button" data-remove-student-rate="${r.id}" class="btn btn-danger-ghost btn-xs">Remove</button>
-                    </div>
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-            <form id="add-student-rate-form" class="form-grid-3">
-              <input name="studentName" type="text" required placeholder="Student name" class="input" />
-              <input name="rate" type="number" min="0" step="5" required placeholder="₪/hr" class="input tabular-nums" />
-              <button type="submit" class="btn btn-primary btn-sm">Add Rate</button>
-            </form>
           </section>
 
           <section class="card card-pad form-stack">
@@ -1485,7 +1489,7 @@
                 <h2 class="card-title">Data &amp; Backup</h2>
                 <p class="card-sub">Export reports or back up your device data.</p>
               </div>
-              <span class="badge badge-muted tabular-nums">v6</span>
+              <span class="badge badge-muted tabular-nums">v7</span>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button type="button" id="btn-export-csv-settings" class="btn btn-secondary btn-sm">Export CSV</button>
@@ -1575,6 +1579,18 @@
         else if (a === 'restore') restoreEvent(id);
         else if (a === 'exclude') toggleExcludeFromLost(id);
         else if (a === 'pay') openPaymentModal(id);
+        else if (a === 'edit-student-rate') {
+          const ev = state.events.find((e) => e.id === id);
+          if (ev) openStudentRateModal(ev);
+        } else if (a === 'track-student') {
+          const ev = state.events.find((e) => e.id === id);
+          if (ev) {
+            E.setStudentIgnored(state.settings, ev.student || ev.title, false);
+            saveState();
+            render();
+            showToast(`Tracking "${ev.student || ev.title}"`, 'Set their rate in Settings → Students & Rates', 'success');
+          }
+        }
         else if (a === 'settle-group') openSettleGroupModal(btn.dataset.group, Number(btn.dataset.count), Number(btn.dataset.total));
       });
     });
@@ -1651,7 +1667,7 @@
         }
         saveState();
         render();
-        showToast(`${cfg.summary}`, `Set to ${cfg.mode === 'employer' ? 'Fixed Rate' : cfg.mode === 'personal' ? 'Personal (by color)' : 'Ignored'} — tap Sync Now`, 'info');
+        showToast(`${cfg.summary}`, `Set to ${cfg.mode === 'employer' ? 'Fixed Rate' : cfg.mode === 'personal' ? 'Personal (by student)' : 'Ignored'} — tap Sync Now`, 'info');
       });
     });
     main.querySelectorAll('[data-cal-rate]').forEach((inp) => {
@@ -1699,37 +1715,30 @@
       });
     });
 
-    main.querySelectorAll('[data-color-toggle]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const cid = cb.dataset.colorToggle;
-        const ex = state.settings.personalClassColors[cid] || {
-          enabled: false,
-          label: '',
-          rate: 0
-        };
-        ex.enabled = cb.checked;
-        state.settings.personalClassColors[cid] = ex;
+    main.querySelectorAll('[data-student-rate]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const name = inp.dataset.studentRate;
+        const raw = inp.value.trim();
+        E.upsertStudentRate(state.settings, name, raw === '' ? null : raw);
+        const key = name.trim().toLowerCase();
+        const n = state.events.filter((e) => E.getStudentKey(e) === key).length;
         saveState();
         render();
+        showToast(raw === '' ? `${name}: rate cleared` : `${name}: ${E.formatILS(Number(raw) || 0)}/hr`, `Applied to ${n} ${n === 1 ? 'class' : 'classes'}`, 'success');
       });
     });
-    main.querySelectorAll('[data-color-label]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        const cid = inp.dataset.colorLabel;
-        if (state.settings.personalClassColors[cid]) { state.settings.personalClassColors[cid].label = inp.value.trim() || E.getColorMeta(cid).name; saveState(); render(); }
+    main.querySelectorAll('[data-student-ignore]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.studentIgnore;
+        const ignore = btn.dataset.ignoreValue === '1';
+        E.setStudentIgnored(state.settings, name, ignore);
+        saveState();
+        render();
+        showToast(ignore ? `"${name}" marked as not a class` : `Tracking "${name}"`, ignore ? 'Hidden from income. Undo under "Not a class".' : 'Counted as classes again', 'info');
       });
     });
-    main.querySelectorAll('[data-color-rate]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        const cid = inp.dataset.colorRate;
-        if (state.settings.personalClassColors[cid]) {
-          state.settings.personalClassColors[cid].rate = Math.max(0, Number(inp.value) || 0);
-          saveState();
-          render();
-          showToast('Rate updated', 'Matching classes recalculated', 'success');
-        }
-      });
-    });
+    const defRate = main.querySelector('#set-default-rate');
+    if (defRate) defRate.addEventListener('change', () => { state.settings.defaultPrivateRate = Math.max(0, Number(defRate.value) || 0); saveState(); render(); });
 
     const empName = main.querySelector('#set-emp-name');
     if (empName) empName.addEventListener('change', () => { state.settings.employerCalendarName = empName.value.trim() || 'Third-Party Calendar'; saveState(); render(); });
@@ -1761,7 +1770,7 @@
         const studentName = String(fd.get('studentName') || '').trim();
         const rate = Math.max(0, Number(fd.get('rate')) || 0);
         if (!studentName) return;
-        state.settings.studentRates.push({ id: 'sr-' + Date.now(), studentName, rate });
+        E.upsertStudentRate(state.settings, studentName, rate);
         saveState();
         render();
         showToast(`Added rate: ${studentName}`, `${E.formatILS(rate)}/hr`, 'success');
@@ -1892,7 +1901,7 @@
       }
     });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js?v=6').then((reg) => {
+      navigator.serviceWorker.register('./sw.js?v=7').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     });

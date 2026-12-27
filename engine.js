@@ -74,7 +74,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 6,
+      schemaVersion: 7,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -99,7 +99,8 @@
         calendarConfigs: {},
         organizerRates: {},
         personalClassColors: {},
-        studentRates: []
+        studentRates: [],
+        ignoredStudents: []
       },
       events: [],
       changeLog: [],
@@ -139,7 +140,10 @@
         ? { ...raw.settings.organizerRates }
         : {},
       personalClassColors: cleanedColors,
-      studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : []
+      studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : [],
+      ignoredStudents: Array.isArray(raw.settings?.ignoredStudents)
+        ? raw.settings.ignoredStudents.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean)
+        : []
     };
 
     if (rawSchema < 5) {
@@ -162,7 +166,7 @@
     const changeLog = Array.isArray(raw.changeLog) ? raw.changeLog : [];
 
     return {
-      schemaVersion: 6,
+      schemaVersion: 7,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),
@@ -202,8 +206,139 @@
     }
     if (getOrganizerRule(ev, settings)) return true;
     if (getEffectiveCalendarRole(ev, settings) === 'employer') return true;
-    const cfg = settings?.personalClassColors?.[String(ev.colorId || 'default')];
-    return Boolean(cfg && cfg.enabled);
+    // Personal calendars: every timed event counts as a class, grouped by student name,
+    // unless the user marked that name as "Not a class" (e.g. Dentist, Gym).
+    return !isStudentIgnored(getStudentKey(ev), settings);
+  }
+
+  function getStudentKey(ev) {
+    return String((ev && (ev.student || ev.title)) || '').trim().toLowerCase();
+  }
+
+  function isStudentIgnored(key, settings) {
+    const k = String(key || '').trim().toLowerCase();
+    if (!k) return false;
+    const list = (settings && settings.ignoredStudents) || [];
+    return list.includes(k);
+  }
+
+  function setStudentIgnored(settings, studentName, ignored) {
+    const k = String(studentName || '').trim().toLowerCase();
+    if (!k) return;
+    settings.ignoredStudents = Array.isArray(settings.ignoredStudents) ? settings.ignoredStudents : [];
+    const idx = settings.ignoredStudents.indexOf(k);
+    if (ignored && idx < 0) settings.ignoredStudents.push(k);
+    if (!ignored && idx >= 0) settings.ignoredStudents.splice(idx, 1);
+  }
+
+  function findStudentRateRule(ev, settings) {
+    const rules = (settings && settings.studentRates) || [];
+    if (!rules.length) return null;
+    const evStudent = String(ev.student || '').trim().toLowerCase();
+    const evTitle = String(ev.title || '').trim().toLowerCase();
+
+    // 1. Exact match on student name or full event title (prevents e.g. "Dan" matching "Daniel" or "אור" matching "אורי")
+    const exact = rules.find((r) => {
+      const k = String(r.studentName || '').trim().toLowerCase();
+      return k && (k === evStudent || k === evTitle);
+    });
+    if (exact) return exact;
+
+    // 2. Fallback: title starts with "<studentName>" followed by space or punctuation separator
+    const escapedSep = /[\s—\-–|:,()]/;
+    return rules.find((r) => {
+      const k = String(r.studentName || '').trim().toLowerCase();
+      if (!k || !evTitle.startsWith(k)) return false;
+      const nextChar = evTitle.charAt(k.length);
+      return !nextChar || escapedSep.test(nextChar);
+    }) || null;
+  }
+
+  function upsertStudentRate(settings, studentName, rate) {
+    const clean = String(studentName || '').trim();
+    if (!clean) return;
+    settings.studentRates = Array.isArray(settings.studentRates) ? settings.studentRates : [];
+    const key = clean.toLowerCase();
+    const idx = settings.studentRates.findIndex((r) => String(r.studentName || '').trim().toLowerCase() === key);
+
+    if (rate === null || rate === '' || rate === undefined) {
+      if (idx >= 0) settings.studentRates.splice(idx, 1);
+      return;
+    }
+
+    const numericRate = Math.max(0, Number(rate) || 0);
+    if (idx >= 0) {
+      settings.studentRates[idx].rate = numericRate;
+    } else {
+      settings.studentRates.push({
+        id: 'sr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+        studentName: clean,
+        rate: numericRate
+      });
+    }
+  }
+
+  function getDetectedStudents(state, nowDate = new Date()) {
+    const settings = state.settings || {};
+    const nowMs = nowDate.getTime();
+    const map = new Map();
+    for (const ev of state.events || []) {
+      if (ev.googleCalendarId && settings.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') continue;
+      if (getOrganizerRule(ev, settings)) continue;
+      if (getEffectiveCalendarRole(ev, settings) !== 'personal') continue;
+      const name = String(ev.student || ev.title || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!map.has(key)) {
+        const rule = findStudentRateRule(ev, settings);
+        map.set(key, {
+          studentName: name,
+          key,
+          classCount: 0,
+          upcomingCount: 0,
+          customRate: rule ? Number(rule.rate) : null,
+          ruleId: rule ? rule.id : null,
+          ignored: isStudentIgnored(key, settings),
+          lastDate: ''
+        });
+      }
+      const row = map.get(key);
+      if (ev.status !== 'canceled') {
+        row.classCount++;
+        if (getClassPhase(ev, nowMs) === 'scheduled') row.upcomingCount++;
+      }
+      if (ev.date > row.lastDate) row.lastDate = ev.date;
+    }
+
+    // Include any manually configured student rates even if they have 0 synced classes yet
+    for (const r of settings.studentRates || []) {
+      const name = String(r.studentName || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          studentName: name,
+          key,
+          classCount: 0,
+          upcomingCount: 0,
+          customRate: Number(r.rate),
+          ruleId: r.id,
+          ignored: isStudentIgnored(key, settings),
+          lastDate: ''
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) =>
+      (a.ignored - b.ignored) ||
+      ((a.customRate === null) - (b.customRate === null)) * -1 ||
+      b.classCount - a.classCount ||
+      a.studentName.localeCompare(b.studentName));
+  }
+
+  function getStudentsNeedingRate(state) {
+    if (Number(state.settings?.defaultPrivateRate) > 0) return [];
+    return getDetectedStudents(state).filter((s) => !s.ignored && s.customRate === null && s.classCount > 0);
   }
 
   function getHourlyRateInfo(ev, settings) {
@@ -225,26 +360,18 @@
         source: (calCfg && calCfg.summary) ? `${calCfg.summary} rate` : 'Third-party fixed rate'
       };
     }
-    const hay = `${ev.student || ''} ${ev.title || ''}`.toLowerCase();
-    const studentMatch = (settings.studentRates || []).find(
-      (r) => r.studentName && r.studentName.trim() && hay.includes(r.studentName.trim().toLowerCase())
-    );
+    const studentMatch = findStudentRateRule(ev, settings);
     if (studentMatch) {
       return {
         rate: Number(studentMatch.rate) || 0,
         source: `Student rate (${studentMatch.studentName})`
       };
     }
-    const colorCfg = settings.personalClassColors?.[String(ev.colorId || 'default')];
-    if (colorCfg && colorCfg.rate !== undefined && colorCfg.rate !== null) {
-      return {
-        rate: Number(colorCfg.rate) || 0,
-        source: colorCfg.label || getColorMeta(ev.colorId, settings, ev).name
-      };
-    }
+    const def = Number(settings.defaultPrivateRate) || 0;
     return {
-      rate: Number(settings.defaultPrivateRate) || 0,
-      source: 'Default private rate'
+      rate: def,
+      source: def > 0 ? 'Default private rate' : 'No rate set',
+      needsRate: def <= 0
     };
   }
 
@@ -623,6 +750,13 @@
     migrateAndSanitizeState,
     getEffectiveCalendarRole,
     isTrackedMathClass,
+    upsertStudentRate,
+    getDetectedStudents,
+    getStudentsNeedingRate,
+    getStudentKey,
+    isStudentIgnored,
+    setStudentIgnored,
+    extractStudentName,
     getHourlyRateInfo,
     getClassPrice,
     getClassPhase,
