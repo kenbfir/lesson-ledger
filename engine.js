@@ -74,7 +74,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 7,
+      schemaVersion: 8,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -83,7 +83,8 @@
         classSearch: '',
         paymentFilter: 'all',
         showIgnoredEvents: false,
-        lastSyncedAt: null
+        lastSyncedAt: null,
+        lastYouTubeSyncedAt: null
       },
       settings: {
         personalCalendarName: 'My Calendar',
@@ -100,9 +101,14 @@
         organizerRates: {},
         personalClassColors: {},
         studentRates: [],
-        ignoredStudents: []
+        ignoredStudents: [],
+        youtubeEnabled: false,
+        youtubeChannelId: '',
+        youtubeChannelTitle: '',
+        youtubeUploadsPlaylistId: ''
       },
       events: [],
+      youtubeVideos: [],
       changeLog: [],
       createdAt: nowDate.toISOString()
     };
@@ -164,9 +170,10 @@
 
     const events = Array.isArray(raw.events) ? raw.events : [];
     const changeLog = Array.isArray(raw.changeLog) ? raw.changeLog : [];
+    const youtubeVideos = Array.isArray(raw.youtubeVideos) ? raw.youtubeVideos : [];
 
     return {
-      schemaVersion: 7,
+      schemaVersion: 8,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),
@@ -176,6 +183,7 @@
       },
       settings: mergedSettings,
       events,
+      youtubeVideos,
       changeLog,
       createdAt: raw.createdAt || fresh.createdAt
     };
@@ -710,6 +718,9 @@
     }
 
     state.ui.lastSyncedAt = nowDate.toISOString();
+    if (Array.isArray(state.youtubeVideos) && state.youtubeVideos.length > 0) {
+      matchYouTubeVideosToClasses(state);
+    }
 
     return { addedTracked, ignoredPersonal, movedCount, canceledCount, restoredCount };
   }
@@ -735,6 +746,267 @@
     }
 
     return { count: unpaid.length, totalILS };
+  }
+
+
+  // ---- YouTube Class Recording Matching ----
+  function escapeRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function isValidYMD(y, m, d) {
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function formatYMD(y, m, d) {
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  }
+
+  function calendarDayDiff(isoA, isoB) {
+    const [ay, am, ad] = String(isoA).split('-').map(Number);
+    const [by, bm, bd] = String(isoB).split('-').map(Number);
+    return Math.round((Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd)) / 86400000);
+  }
+
+  function parseDateFromVideoTitle(title, publishedAtIso) {
+    const text = String(title || '');
+    if (!text) return null;
+
+    // 1. ISO: YYYY-MM-DD / YYYY.MM.DD / YYYY/MM/DD
+    const isoMatch = text.match(/(?<!\d)(20\d{2})[-./](\d{1,2})[-./](\d{1,2})(?!\d)/);
+    if (isoMatch) {
+      const y = Number(isoMatch[1]);
+      const m = Number(isoMatch[2]);
+      const d = Number(isoMatch[3]);
+      if (isValidYMD(y, m, d)) return formatYMD(y, m, d);
+    }
+
+    // 2. Israeli DMY with year: DD.MM.YYYY / DD/MM/YYYY / DD-MM-YY
+    const dmyMatch = text.match(/(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?!\d)/);
+    if (dmyMatch) {
+      let d = Number(dmyMatch[1]);
+      let m = Number(dmyMatch[2]);
+      let y = Number(dmyMatch[3]);
+      if (y < 100) y += 2000;
+      if (d <= 12 && m > 12) { const tmp = d; d = m; m = tmp; }
+      if (isValidYMD(y, m, d)) return formatYMD(y, m, d);
+    }
+
+    // 3. Israeli DM without year: DD.MM or DD/MM (e.g. "Roni 27.12" or "רוני 5/1")
+    const dmMatch = text.match(/(?<![\d:₪])(\d{1,2})[./](\d{1,2})(?![\d:])/);
+    if (dmMatch) {
+      let d = Number(dmMatch[1]);
+      let m = Number(dmMatch[2]);
+      if (d <= 12 && m > 12) { const tmp = d; d = m; m = tmp; }
+      const pubDate = publishedAtIso ? new Date(publishedAtIso) : new Date();
+      const baseYear = Number.isNaN(pubDate.getTime()) ? new Date().getFullYear() : pubDate.getFullYear();
+      const refIso = Number.isNaN(pubDate.getTime()) ? toLocalISO(new Date()) : toLocalISO(pubDate);
+      let bestIso = null;
+      let bestAbsDiff = Infinity;
+      for (const candY of [baseYear - 1, baseYear, baseYear + 1]) {
+        if (!isValidYMD(candY, m, d)) continue;
+        const candIso = formatYMD(candY, m, d);
+        const absDiff = Math.abs(calendarDayDiff(candIso, refIso));
+        if (absDiff < bestAbsDiff) {
+          bestAbsDiff = absDiff;
+          bestIso = candIso;
+        }
+      }
+      if (bestIso) return bestIso;
+    }
+
+    return null;
+  }
+
+  function containsWholeWordUnicode(haystack, needle) {
+    const cleanNeedle = String(needle || '').trim().toLowerCase();
+    if (cleanNeedle.length < 2) return false;
+    try {
+      const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(cleanNeedle)}(?![\\p{L}\\p{N}])`, 'u');
+      return re.test(String(haystack || '').toLowerCase());
+    } catch {
+      return String(haystack || '').toLowerCase().includes(cleanNeedle);
+    }
+  }
+
+  function scoreVideoMatch(ev, video) {
+    if (!ev || !video) return null;
+    const student = String(ev.student || extractStudentName(ev.title) || '').trim();
+    if (student.length < 2) return null;
+
+    const title = String(video.title || '');
+    const fullMatch = containsWholeWordUnicode(title, student);
+    const words = student.split(/\s+/).filter(Boolean);
+    const firstName = words.length >= 2 && words[0].length >= 2 ? words[0] : '';
+    const firstNameMatch = !fullMatch && firstName ? containsWholeWordUnicode(title, firstName) : false;
+
+    if (!fullMatch && !firstNameMatch) return null;
+
+    const titleDate = video.parsedDate || parseDateFromVideoTitle(title, video.publishedAt);
+    const uploadDate = video.publishedAt && !Number.isNaN(new Date(video.publishedAt).getTime())
+      ? toLocalISO(new Date(video.publishedAt))
+      : null;
+
+    if (titleDate) {
+      const d = Math.abs(calendarDayDiff(titleDate, ev.date));
+      if (d > 1) return null; // Explicit date in title disagrees with class date
+      if (fullMatch && d === 0) return { score: 100, matchedBy: 'name+title-date' };
+      if (fullMatch && d === 1) return { score: 75, matchedBy: 'name+title-date-near' };
+      if (firstNameMatch && d === 0) return { score: 65, matchedBy: 'firstname+title-date' };
+      return null;
+    }
+
+    if (!uploadDate) return null;
+    const diff = calendarDayDiff(uploadDate, ev.date); // positive = uploaded after class
+    if (fullMatch && diff === 0) return { score: 85, matchedBy: 'name+upload-date' };
+    if (fullMatch && diff >= -1 && diff <= 3) return { score: 65 - Math.abs(diff) * 5, matchedBy: 'name+recent-upload' };
+    return null;
+  }
+
+  function normalizeYouTubeVideoItem(item) {
+    if (!item || typeof item !== 'object') return null;
+    const videoId = String(
+      item.contentDetails?.videoId ||
+      item.snippet?.resourceId?.videoId ||
+      item.videoId ||
+      ''
+    ).trim();
+    if (!videoId) return null;
+    const title = String(item.snippet?.title || item.title || '').trim();
+    if (!title || title === 'Deleted video') return null;
+    const publishedAt = String(
+      item.contentDetails?.videoPublishedAt ||
+      item.snippet?.publishedAt ||
+      item.publishedAt ||
+      ''
+    ).trim();
+    const privacyStatus = String(item.status?.privacyStatus || item.privacyStatus || 'unlisted').toLowerCase();
+    const thumbnail = String(
+      item.snippet?.thumbnails?.medium?.url ||
+      item.snippet?.thumbnails?.default?.url ||
+      item.thumbnail ||
+      ''
+    );
+    const parsedDate = parseDateFromVideoTitle(title, publishedAt);
+    return {
+      videoId,
+      title,
+      publishedAt,
+      privacyStatus,
+      thumbnail,
+      parsedDate,
+      url: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+    };
+  }
+
+  function matchYouTubeVideosToClasses(state) {
+    const videos = Array.isArray(state.youtubeVideos) ? state.youtubeVideos : [];
+    const videoMap = new Map(videos.map((v) => [v.videoId, v]));
+    const usedVideoIds = new Set();
+    const matchedEventIds = new Set();
+
+    // 1. Reset auto-matches and honor explicit manual links/unlinks first
+    for (const ev of state.events || []) {
+      ev.youtubeVideo = null;
+      if (ev.youtubeManualVideoId === '__none__') {
+        matchedEventIds.add(ev.id);
+      } else if (ev.youtubeManualVideoId && videoMap.has(ev.youtubeManualVideoId)) {
+        const v = videoMap.get(ev.youtubeManualVideoId);
+        ev.youtubeVideo = {
+          videoId: v.videoId,
+          title: v.title,
+          url: v.url,
+          publishedAt: v.publishedAt,
+          privacyStatus: v.privacyStatus,
+          matchedBy: 'manual'
+        };
+        usedVideoIds.add(v.videoId);
+        matchedEventIds.add(ev.id);
+      }
+    }
+
+    // 2. Score all eligible (tracked, non-canceled) events against remaining videos
+    const candidates = [];
+    for (const ev of state.events || []) {
+      if (matchedEventIds.has(ev.id)) continue;
+      if (ev.status === 'canceled') continue;
+      if (!isTrackedMathClass(ev, state.settings)) continue;
+
+      const evStartMs = new Date(`${ev.date}T${ev.startTime || '12:00'}:00`).getTime();
+      for (const v of videos) {
+        if (usedVideoIds.has(v.videoId)) continue;
+        const m = scoreVideoMatch(ev, v);
+        if (!m) continue;
+        const pubMs = v.publishedAt ? new Date(v.publishedAt).getTime() : evStartMs;
+        const timeDist = Number.isNaN(pubMs) ? 0 : Math.abs(pubMs - evStartMs);
+        candidates.push({ ev, video: v, score: m.score, matchedBy: m.matchedBy, timeDist });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.timeDist - b.timeDist);
+
+    // 3. Greedy 1-to-1 assignment
+    for (const c of candidates) {
+      if (matchedEventIds.has(c.ev.id) || usedVideoIds.has(c.video.videoId)) continue;
+      c.ev.youtubeVideo = {
+        videoId: c.video.videoId,
+        title: c.video.title,
+        url: c.video.url,
+        publishedAt: c.video.publishedAt,
+        privacyStatus: c.video.privacyStatus,
+        matchedBy: c.matchedBy
+      };
+      matchedEventIds.add(c.ev.id);
+      usedVideoIds.add(c.video.videoId);
+    }
+
+    const matchedCount = (state.events || []).filter((e) => Boolean(e.youtubeVideo)).length;
+    const unmatchedVideos = videos.filter((v) => !usedVideoIds.has(v.videoId));
+    return { matchedCount, unmatchedVideos };
+  }
+
+  function reconcileYouTubeVideos(state, rawItems, nowDate = new Date()) {
+    const byId = new Map();
+    for (const item of rawItems || []) {
+      const norm = normalizeYouTubeVideoItem(item);
+      if (norm && !byId.has(norm.videoId)) {
+        byId.set(norm.videoId, norm);
+      }
+    }
+    const normalized = Array.from(byId.values()).sort((a, b) =>
+      String(b.publishedAt || '').localeCompare(String(a.publishedAt || ''))
+    );
+    state.youtubeVideos = normalized;
+    state.ui.lastYouTubeSyncedAt = nowDate.toISOString();
+    const res = matchYouTubeVideosToClasses(state);
+    return {
+      totalVideos: normalized.length,
+      matchedCount: res.matchedCount,
+      unmatchedCount: res.unmatchedVideos.length,
+      unmatchedVideos: res.unmatchedVideos
+    };
+  }
+
+  function linkYouTubeVideoToEvent(state, eventId, videoId) {
+    const ev = (state.events || []).find((e) => e.id === eventId);
+    if (!ev) return null;
+    if (videoId === '__none__') {
+      ev.youtubeManualVideoId = '__none__';
+    } else if (videoId) {
+      ev.youtubeManualVideoId = String(videoId);
+    } else {
+      delete ev.youtubeManualVideoId;
+    }
+    return matchYouTubeVideosToClasses(state);
+  }
+
+  function getCompletedClassesWithoutVideo(classes, state, nowMs = Date.now()) {
+    const hasSyncedYT = Boolean(state.ui?.lastYouTubeSyncedAt || (state.youtubeVideos && state.youtubeVideos.length > 0));
+    if (!hasSyncedYT) return [];
+    return (classes || []).filter((ev) => getClassPhase(ev, nowMs) === 'completed' && !ev.youtubeVideo);
   }
 
   return {
@@ -765,6 +1037,12 @@
     filterIgnoredPersonalEvents,
     computeMetrics,
     reconcileGoogleCalendarSync,
-    settleGroupPaymentsInState
+    settleGroupPaymentsInState,
+    parseDateFromVideoTitle,
+    scoreVideoMatch,
+    reconcileYouTubeVideos,
+    matchYouTubeVideosToClasses,
+    linkYouTubeVideoToEvent,
+    getCompletedClassesWithoutVideo
   };
 });

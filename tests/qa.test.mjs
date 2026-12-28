@@ -18,7 +18,8 @@ test('createCleanState starts completely blank with zero mock data, colors, or e
   assert.equal(s.settings.employerHourlyRate, 0);
   assert.equal(s.settings.defaultPrivateRate, 0);
   assert.equal(s.settings.ignoredStudents.length, 0);
-  assert.equal(s.schemaVersion, 7);
+  assert.equal(s.schemaVersion, 8);
+  assert.equal(s.youtubeVideos.length, 0);
 });
 
 test('migrateAndSanitizeState strips legacy sample data and untouched example colors/rates while preserving user customizations', () => {
@@ -43,7 +44,7 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   };
 
   const clean = E.migrateAndSanitizeState(legacyV2, NOW);
-  assert.equal(clean.schemaVersion, 7);
+  assert.equal(clean.schemaVersion, 8);
   assert.equal(clean.settings.employerHourlyRate, 0);
   assert.equal(clean.settings.defaultPrivateRate, 0);
   assert.equal(clean.settings.googleClientId, 'my-client-id.apps.googleusercontent.com');
@@ -245,4 +246,85 @@ test('Separates two calendars (blueish personal by student vs brown third-party 
   // Ignoring a calendar hides its events entirely
   state.settings.calendarConfigs['cal-brown'].mode = 'ignore';
   assert.equal(E.filterTrackedClasses(state, NOW).length, 2);
+});
+
+test('parseDateFromVideoTitle parses Israeli DD.MM, DD/MM/YYYY, ISO dates, year boundaries, and ignores times', () => {
+  assert.equal(E.parseDateFromVideoTitle('Roni 27.12', '2026-12-27T18:00:00Z'), '2026-12-27');
+  assert.equal(E.parseDateFromVideoTitle('Roni - 27/12/2026', '2026-12-27T18:00:00Z'), '2026-12-27');
+  assert.equal(E.parseDateFromVideoTitle('רוני 5.1', '2027-01-05T19:00:00Z'), '2027-01-05');
+  assert.equal(E.parseDateFromVideoTitle('Roni 31.12', '2027-01-01T01:00:00Z'), '2026-12-31');
+  assert.equal(E.parseDateFromVideoTitle('Gal 2026-12-22', '2026-12-22T18:00:00Z'), '2026-12-22');
+  assert.equal(E.parseDateFromVideoTitle('Roni 16:00', '2026-12-27T18:00:00Z'), null);
+});
+
+test('YouTube reconciliation matches unlisted uploads by student name + date (EN & Hebrew), respects word boundaries, flags missing videos, and supports manual link/unlink', () => {
+  const state = E.createCleanState(NOW);
+  E.upsertStudentRate(state.settings, 'Roni', 200);
+  E.upsertStudentRate(state.settings, 'אור', 180);
+  E.upsertStudentRate(state.settings, 'אורי', 180);
+  E.upsertStudentRate(state.settings, 'Gal', 210);
+
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 'c1', summary: 'Roni — Algebra', start: { dateTime: '2026-12-22T15:00:00Z' }, end: { dateTime: '2026-12-22T16:00:00Z' } },
+    { id: 'c2', summary: 'אור — טריגו', start: { dateTime: '2026-12-23T15:00:00Z' }, end: { dateTime: '2026-12-23T16:00:00Z' } },
+    { id: 'c3', summary: 'אורי — אלגברה', start: { dateTime: '2026-12-23T17:00:00Z' }, end: { dateTime: '2026-12-23T18:00:00Z' } },
+    { id: 'c4', summary: 'Gal — Calculus', start: { dateTime: '2026-12-24T14:00:00Z' }, end: { dateTime: '2026-12-24T15:00:00Z' } },
+    { id: 'c5', summary: 'Roni — Future', start: { dateTime: '2026-12-29T15:00:00Z' }, end: { dateTime: '2026-12-29T16:00:00Z' } }
+  ], WIN_START, WIN_END, NOW);
+
+  const ytApiItems = [
+    {
+      snippet: { title: 'Roni - 22/12/2026', publishedAt: '2026-12-22T17:30:00Z', resourceId: { videoId: 'vidRoni22' } },
+      contentDetails: { videoId: 'vidRoni22', videoPublishedAt: '2026-12-22T17:30:00Z' },
+      status: { privacyStatus: 'unlisted' }
+    },
+    {
+      snippet: { title: 'אור 23.12', publishedAt: '2026-12-23T18:00:00Z', resourceId: { videoId: 'vidOr23' } },
+      contentDetails: { videoId: 'vidOr23', videoPublishedAt: '2026-12-23T18:00:00Z' },
+      status: { privacyStatus: 'unlisted' }
+    },
+    {
+      // Wrong date for Roni's 29.12 class — must NOT match!
+      snippet: { title: 'Roni 10.12', publishedAt: '2026-12-10T18:00:00Z', resourceId: { videoId: 'vidRoniOld' } },
+      contentDetails: { videoId: 'vidRoniOld', videoPublishedAt: '2026-12-10T18:00:00Z' },
+      status: { privacyStatus: 'unlisted' }
+    },
+    {
+      // Typo title (manual link test later)
+      snippet: { title: 'Gla class recording', publishedAt: '2026-12-24T18:00:00Z', resourceId: { videoId: 'vidGalTypo' } },
+      contentDetails: { videoId: 'vidGalTypo', videoPublishedAt: '2026-12-24T18:00:00Z' },
+      status: { privacyStatus: 'unlisted' }
+    }
+  ];
+
+  const res = E.reconcileYouTubeVideos(state, ytApiItems, NOW);
+  assert.equal(res.totalVideos, 4);
+  assert.equal(res.matchedCount, 2);
+  assert.equal(res.unmatchedCount, 2);
+
+  const roni22 = state.events.find((e) => e.id === 'gcal:personal:c1');
+  const or23 = state.events.find((e) => e.id === 'gcal:personal:c2');
+  const ori23 = state.events.find((e) => e.id === 'gcal:personal:c3');
+  const gal24 = state.events.find((e) => e.id === 'gcal:personal:c4');
+  const roni29 = state.events.find((e) => e.id === 'gcal:personal:c5');
+
+  assert.equal(roni22.youtubeVideo?.videoId, 'vidRoni22');
+  assert.equal(roni22.youtubeVideo?.url, 'https://www.youtube.com/watch?v=vidRoni22');
+  assert.equal(or23.youtubeVideo?.videoId, 'vidOr23');
+  assert.equal(ori23.youtubeVideo, null); // "אור" must NOT bleed into "אורי"
+  assert.equal(gal24.youtubeVideo, null);
+  assert.equal(roni29.youtubeVideo, null); // "Roni 10.12" must NOT match 29.12
+
+  // Past classes without video: אורי (Dec 23) and Gal (Dec 24); future Roni (Dec 29) excluded
+  const missing = E.getCompletedClassesWithoutVideo(E.filterTrackedClasses(state, NOW), state, NOW.getTime());
+  assert.deepEqual(missing.map((e) => e.student).sort(), ['Gal', 'אורי']);
+
+  // Manual link of typo video to Gal
+  E.linkYouTubeVideoToEvent(state, gal24.id, 'vidGalTypo');
+  assert.equal(gal24.youtubeVideo?.videoId, 'vidGalTypo');
+  assert.equal(gal24.youtubeVideo?.matchedBy, 'manual');
+
+  // Manual unlink of Roni 22
+  E.linkYouTubeVideoToEvent(state, roni22.id, '__none__');
+  assert.equal(roni22.youtubeVideo, null);
 });

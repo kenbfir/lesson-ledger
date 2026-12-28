@@ -13,38 +13,50 @@
     'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
     'https://www.googleapis.com/auth/calendar.events.readonly'
   ];
+  const YOUTUBE_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+  const YOUTUBE_API_ENABLE_URL = 'https://console.cloud.google.com/apis/library/youtube.googleapis.com?utm_source=antigravity';
 
   // ---- In-Memory Google OAuth Token (never persisted to localStorage) ----
   let gsiTokenClient = null;
   let gsiClientIdBound = '';
+  let gsiScopesBound = '';
   let cachedAccessToken = null;
+  let grantedScopes = '';
   let tokenExpiryTime = null;
   let inFlightTokenPromise = null;
   let pendingResolve = null;
   let pendingReject = null;
   let gcalErrorMessage = '';
+  let youtubeErrorMessage = '';
   let availableGoogleCalendars = [];
 
   function hasValidAccessToken() {
     return Boolean(cachedAccessToken && tokenExpiryTime && Date.now() < tokenExpiryTime);
   }
 
+  function hasYouTubeScope() {
+    return hasValidAccessToken() && grantedScopes.includes('youtube');
+  }
+
   function clearAccessToken() {
     cachedAccessToken = null;
+    grantedScopes = '';
     tokenExpiryTime = null;
     const rej = pendingReject;
     pendingResolve = null;
     pendingReject = null;
     inFlightTokenPromise = null;
-    if (rej) rej(new Error('Google Calendar session cleared.'));
+    if (rej) rej(new Error('Google session cleared.'));
   }
 
-  function initGsiClient(clientId) {
+  function initGsiClient(clientId, includeYouTube = false) {
     if (!clientId || typeof window === 'undefined' || !window.google?.accounts?.oauth2) return false;
-    if (gsiTokenClient && gsiClientIdBound === clientId) return true;
+    const desiredScopes = (includeYouTube ? [...GCAL_SCOPES, YOUTUBE_SCOPE] : GCAL_SCOPES).join(' ');
+    if (gsiTokenClient && gsiClientIdBound === clientId && gsiScopesBound === desiredScopes) return true;
     gsiTokenClient = window.google.accounts.oauth2.initTokenClient({
       client_id: clientId,
-      scope: GCAL_SCOPES.join(' '),
+      scope: desiredScopes,
+      include_granted_scopes: true,
       callback: (res) => {
         const [resolve, reject] = [pendingResolve, pendingReject];
         pendingResolve = null;
@@ -52,6 +64,7 @@
         if (res.error) return reject?.(new Error(res.error_description || res.error));
         if (!res.access_token) return reject?.(new Error('No access token returned by Google.'));
         cachedAccessToken = res.access_token;
+        grantedScopes = String(res.scope || desiredScopes);
         tokenExpiryTime = Date.now() + ((res.expires_in || 3599) - 300) * 1000;
         resolve?.(res.access_token);
       },
@@ -63,15 +76,21 @@
       }
     });
     gsiClientIdBound = clientId;
+    gsiScopesBound = desiredScopes;
     return true;
   }
 
-  async function requestGoogleToken(interactive = true) {
-    if (hasValidAccessToken()) return cachedAccessToken;
+  async function requestGoogleToken(interactive = true, opts = {}) {
+    const requireYouTube = Boolean(opts.requireYouTube);
+    const forceConsent = Boolean(opts.forceConsent);
+    if (!forceConsent && hasValidAccessToken() && (!requireYouTube || hasYouTubeScope())) {
+      return cachedAccessToken;
+    }
     if (!interactive) throw new Error('Not authenticated');
     const clientId = (state.settings.googleClientId || '').trim();
     if (!clientId) throw new Error('Paste your Google OAuth Client ID in Settings first.');
-    if (!initGsiClient(clientId)) throw new Error('Google sign-in script is still loading. Please try again.');
+    const includeYouTube = requireYouTube || Boolean(state.settings.youtubeEnabled);
+    if (!initGsiClient(clientId, includeYouTube)) throw new Error('Google sign-in script is still loading. Please try again.');
     if (inFlightTokenPromise) return inFlightTokenPromise;
 
     inFlightTokenPromise = new Promise((resolve, reject) => {
@@ -85,7 +104,8 @@
       pendingResolve = (t) => { window.clearTimeout(tid); inFlightTokenPromise = null; resolve(t); };
       pendingReject = (e) => { window.clearTimeout(tid); inFlightTokenPromise = null; reject(e); };
       try {
-        gsiTokenClient.requestAccessToken({});
+        const promptOpts = opts.prompt ? { prompt: opts.prompt } : (forceConsent ? { prompt: 'consent' } : {});
+        gsiTokenClient.requestAccessToken(promptOpts);
       } catch (err) {
         window.clearTimeout(tid);
         pendingResolve = null;
@@ -97,8 +117,8 @@
     return inFlightTokenPromise;
   }
 
-  async function fetchGoogleApi(url, interactive = true) {
-    const token = await requestGoogleToken(interactive);
+  async function fetchGoogleApi(url, interactive = true, opts = {}) {
+    const token = await requestGoogleToken(interactive, opts);
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) {
       clearAccessToken();
@@ -106,9 +126,66 @@
     }
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(`Google Calendar API error (${res.status}): ${text || res.statusText}`);
+      const apiLabel = opts.requireYouTube ? 'YouTube API' : 'Google Calendar API';
+      throw new Error(`${apiLabel} error (${res.status}): ${text || res.statusText}`);
     }
     return res.json();
+  }
+
+  async function syncYouTubeVideos(interactive = true, forceConsent = false, promptOverride = '') {
+    youtubeErrorMessage = '';
+    try {
+      const chData = await fetchGoogleApi(
+        'https://www.googleapis.com/youtube/v3/channels?part=snippet,contentDetails&mine=true',
+        interactive,
+        { requireYouTube: true, forceConsent, prompt: promptOverride }
+      );
+      const channel = (chData.items || [])[0];
+      if (!channel) {
+        throw new Error('No YouTube channel found on this Google account. If your uploads are on a Brand Account or another account, tap Switch Account / Channel.');
+      }
+      const uploadsId = channel.contentDetails?.relatedPlaylists?.uploads || '';
+      if (!uploadsId) {
+        throw new Error('Could not find the uploads playlist for this YouTube channel.');
+      }
+
+      state.settings.youtubeEnabled = true;
+      state.settings.youtubeChannelId = channel.id;
+      state.settings.youtubeChannelTitle = channel.snippet?.title || 'My YouTube Channel';
+      state.settings.youtubeUploadsPlaylistId = uploadsId;
+
+      const cutoffMs = Date.now() - 75 * 86400000; // cover past + current + next month window
+      const allItems = [];
+      let pageToken = '';
+      for (let page = 0; page < 4; page++) {
+        const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails,status&playlistId=${encodeURIComponent(uploadsId)}&maxResults=50${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
+        const pData = await fetchGoogleApi(url, interactive, { requireYouTube: true });
+        const items = pData.items || [];
+        allItems.push(...items);
+        if (!pData.nextPageToken || items.length === 0) break;
+        const lastItem = items[items.length - 1];
+        const lastPub = lastItem.contentDetails?.videoPublishedAt || lastItem.snippet?.publishedAt;
+        if (lastPub && new Date(lastPub).getTime() < cutoffMs) break;
+        pageToken = pData.nextPageToken;
+      }
+
+      const res = E.reconcileYouTubeVideos(state, allItems, new Date());
+      saveState();
+      render();
+      return {
+        channelTitle: state.settings.youtubeChannelTitle,
+        ...res
+      };
+    } catch (err) {
+      const msg = err.message || String(err);
+      if (msg.includes('accessNotConfigured') || msg.includes('SERVICE_DISABLED') || msg.includes('has not been used in project') || (msg.includes('403') && msg.toLowerCase().includes('youtube'))) {
+        youtubeErrorMessage = 'YouTube Data API v3 is not enabled yet in your Google Cloud project. Tap "Enable YouTube API" below, enable it, then tap Connect YouTube again.';
+      } else {
+        youtubeErrorMessage = msg;
+      }
+      render();
+      throw new Error(youtubeErrorMessage);
+    }
   }
 
   async function connectGoogleCalendars() {
@@ -205,11 +282,21 @@
         totals.restoredCount += diff.restoredCount;
       }
 
+      let ytSummary = '';
+      if (state.settings.youtubeEnabled) {
+        try {
+          const yt = await syncYouTubeVideos(true, false);
+          ytSummary = ` · ${yt.matchedCount} videos linked`;
+        } catch (ytErr) {
+          ytSummary = ' · YouTube sync needs attention (see Settings)';
+        }
+      }
+
       saveState();
       render();
       showToast(
-        `Synced ${targets.length} ${targets.length === 1 ? 'calendar' : 'calendars'}`,
-        `${totals.addedTracked} new · ${totals.movedCount} moved · ${totals.canceledCount} canceled`,
+        `Synced ${targets.length} ${targets.length === 1 ? 'calendar' : 'calendars'}${state.settings.youtubeEnabled && !ytSummary.includes('attention') ? ' + YouTube' : ''}`,
+        `${totals.addedTracked} new · ${totals.movedCount} moved · ${totals.canceledCount} canceled${ytSummary}`,
         'success'
       );
     } catch (err) {
@@ -293,6 +380,7 @@
     ev.cancelReason = reason;
     ev.excludeFromLost = false;
     if (ev.paymentStatus === 'unpaid') ev.paymentStatus = 'waived';
+    if (state.youtubeVideos?.length) E.matchYouTubeVideosToClasses(state);
     pushChangeLog({
       type: 'canceled',
       eventId: ev.id,
@@ -315,6 +403,7 @@
     ev.cancelReason = null;
     ev.excludeFromLost = false;
     if (ev.paymentStatus === 'waived') ev.paymentStatus = 'unpaid';
+    if (state.youtubeVideos?.length) E.matchYouTubeVideosToClasses(state);
     pushChangeLog({
       type: 'restored',
       eventId: ev.id,
@@ -360,6 +449,7 @@
     }
     ev.movedHistory = ev.movedHistory || [];
     ev.movedHistory.push({ fromDate: oldDate, fromTime: oldTime, toDate: newDate, toTime: newStartTime, detectedAt: todayISO() });
+    if (state.youtubeVideos?.length) E.matchYouTubeVideosToClasses(state);
 
     const diff = E.getClassPrice(ev, state.settings) - oldPrice;
     const durNote = oldDur !== ev.durationMin ? ` · ${oldDur}m → ${ev.durationMin}m` : '';
@@ -656,6 +746,7 @@
           paymentNote: ''
         };
         state.events.push(newEv);
+        if (state.youtubeVideos?.length) E.matchYouTubeVideosToClasses(state);
         if (E.isTrackedMathClass(newEv, state.settings)) {
           const price = E.getClassPrice(newEv, state.settings);
           pushChangeLog({
@@ -681,7 +772,7 @@
   // ---- Export & Backup ----
   function exportCSV() {
     const classes = E.filterTrackedClasses(state);
-    const headers = ['Date', 'Start', 'End', 'Duration (min)', 'Calendar', 'Google Calendar', 'Student', 'Title', 'Hourly Rate (ILS)', 'Amount (ILS)', 'Status', 'Payment Status', 'Payment Method', 'Paid Date', 'Cancel Reason'];
+    const headers = ['Date', 'Start', 'End', 'Duration (min)', 'Calendar', 'Google Calendar', 'Student', 'Title', 'Hourly Rate (ILS)', 'Amount (ILS)', 'Status', 'Payment Status', 'Payment Method', 'Paid Date', 'Cancel Reason', 'YouTube Video'];
     const rows = classes.map((ev) => {
       const { rate } = E.getHourlyRateInfo(ev, state.settings);
       const price = E.getClassPrice(ev, state.settings);
@@ -690,7 +781,7 @@
         ev.calendar === 'employer' ? state.settings.employerCalendarName : state.settings.personalCalendarName,
         ev.calendarName || '', ev.student, ev.title, rate,
         ev.status === 'canceled' && ev.excludeFromLost ? 0 : price,
-        E.getClassPhase(ev), ev.paymentStatus, ev.paymentMethod || '', ev.paidAt || '', ev.cancelReason || ''
+        E.getClassPhase(ev), ev.paymentStatus, ev.paymentMethod || '', ev.paidAt || '', ev.cancelReason || '', (ev.youtubeVideo && ev.youtubeVideo.url) || ''
       ].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',');
     });
     downloadFile('\uFEFF' + [headers.join(','), ...rows].join('\n'), `lessonledger-${state.ui.period}-${todayISO()}.csv`, 'text/csv;charset=utf-8;');
@@ -800,6 +891,7 @@
 
     return `
       ${renderNeedsRateBanner()}
+      ${renderMissingVideoBanner(classes)}
       <section class="kpi-grid" aria-label="Income overview">
         <div class="kpi-card">
           <div class="kpi-label"><span>Earned</span></div>
@@ -950,6 +1042,100 @@
     });
   }
 
+  function renderMissingVideoBanner(classes) {
+    const missing = E.getCompletedClassesWithoutVideo(classes, state);
+    if (!missing.length) return '';
+    const sample = missing.slice(0, 3).map((ev) => `${escapeHtml(ev.student || ev.title)} (${E.formatShortDate(ev.date)})`).join(', ')
+      + (missing.length > 3 ? ` +${missing.length - 3} more` : '');
+    return `
+      <section class="card card-pad" style="border-color:var(--yt-border); display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong style="font-size:14px;">${missing.length} past ${missing.length === 1 ? 'class has' : 'classes have'} no YouTube video</strong>
+          <button type="button" data-action="review-no-video" class="btn btn-secondary btn-sm">Review</button>
+        </div>
+        <div style="font-size:12px; color:var(--ink-muted);">${sample} — check if they happened, link a video, or cancel.</div>
+      </section>
+    `;
+  }
+
+  function openVideoLinkModal(ev) {
+    const videos = state.youtubeVideos || [];
+    const current = ev.youtubeVideo;
+    const usedByOthers = new Set(
+      state.events
+        .filter((e) => e.id !== ev.id && e.youtubeVideo)
+        .map((e) => e.youtubeVideo.videoId)
+    );
+    const sortedVideos = [...videos].sort((a, b) => {
+      const aUsed = usedByOthers.has(a.videoId) ? 1 : 0;
+      const bUsed = usedByOthers.has(b.videoId) ? 1 : 0;
+      if (aUsed !== bUsed) return aUsed - bUsed;
+      return String(b.publishedAt || '').localeCompare(String(a.publishedAt || ''));
+    });
+
+    openModal('YouTube Class Video', `
+      <form id="video-link-form" class="form-stack">
+        <div class="subtle-box">
+          <div style="font-weight:600;">${escapeHtml(ev.title)}</div>
+          <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${E.formatShortDate(ev.date)} · ${ev.startTime} (${ev.durationMin}m)</div>
+        </div>
+        ${current ? `
+          <div class="subtle-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div class="min-w-0">
+              <div style="font-size:11px; color:var(--ink-muted);">Linked video${current.matchedBy === 'manual' ? ' (manual)' : ''}</div>
+              <div style="font-weight:600; font-size:13px;" class="truncate">${escapeHtml(current.title)}</div>
+            </div>
+            <a href="${escapeHtml(current.url)}" target="_blank" rel="noopener noreferrer" class="badge badge-yt" style="flex-shrink:0;">▶ Watch</a>
+          </div>
+        ` : `
+          <p style="font-size:12px; color:var(--ink-muted); margin:0;">No YouTube video matched this class automatically. Pick a video below to link it, or cancel the class if it didn't happen.</p>
+        `}
+        ${sortedVideos.length > 0 ? `
+          <label class="field">
+            <span class="field-label">Select a video from your channel</span>
+            <select name="videoId" class="select">
+              <option value="__none__" ${!current ? 'selected' : ''}>— No video linked —</option>
+              ${sortedVideos.map((v) => {
+                const dateTag = v.parsedDate ? E.formatShortDate(v.parsedDate) : (v.publishedAt ? E.formatShortDate(v.publishedAt.slice(0, 10)) : '');
+                const usedTag = usedByOthers.has(v.videoId) ? ' [linked elsewhere]' : '';
+                return `<option value="${escapeHtml(v.videoId)}" ${current && current.videoId === v.videoId ? 'selected' : ''}>${escapeHtml(v.title)}${dateTag ? ' (' + dateTag + ')' : ''}${usedTag}</option>`;
+              }).join('')}
+            </select>
+          </label>
+        ` : `
+          <p style="font-size:12px; color:var(--ink-muted); margin:0;">No YouTube videos synced yet. Connect YouTube in Settings first.</p>
+        `}
+        <div class="modal-foot">
+          ${ev.status !== 'canceled' ? `<button type="button" data-modal-cancel-class class="btn btn-danger-ghost btn-sm">Didn't Happen (Cancel)</button>` : ''}
+          <button type="button" data-close-modal class="btn btn-ghost btn-sm">Close</button>
+          ${sortedVideos.length > 0 ? `<button type="submit" class="btn btn-primary btn-sm">Save</button>` : ''}
+        </div>
+      </form>
+    `, (root) => {
+      const form = root.querySelector('#video-link-form');
+      if (form) {
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const sel = root.querySelector('select[name="videoId"]');
+          if (!sel) return closeModal();
+          const val = sel.value;
+          E.linkYouTubeVideoToEvent(state, ev.id, val);
+          saveState();
+          render();
+          closeModal();
+          showToast(val === '__none__' ? 'Video unlinked' : 'YouTube video linked', ev.student || ev.title, 'success');
+        });
+      }
+      const cancelBtn = root.querySelector('[data-modal-cancel-class]');
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => {
+          closeModal();
+          openCancelModal(ev.id);
+        });
+      }
+    });
+  }
+
   function renderClassCard(ev, compact = false) {
     const phase = E.getClassPhase(ev);
     const color = E.getColorMeta(ev.colorId, state.settings, ev);
@@ -989,9 +1175,14 @@
                 ${statusBadge}
                 <span class="badge ${effectiveRole === 'employer' ? 'badge-info' : 'badge-muted'}">${escapeHtml(calLabel)}</span>
                 ${moved ? `<span class="badge badge-info">Moved</span>` : ''}
-                ${effectiveRole === 'personal' && !E.getHourlyRateInfo(ev, state.settings).source.startsWith('Invited')
+                ${effectiveRole === 'personal' && !rateInfo.source.startsWith('Invited')
                   ? `<button type="button" data-action="edit-student-rate" data-id="${ev.id}" class="badge badge-btn ${rateInfo.needsRate ? 'badge-warning' : 'badge-muted'}" title="Edit rate for all of ${escapeHtml(ev.student || ev.title)}'s classes">${rateInfo.needsRate ? 'Set rate' : E.formatILS(rateInfo.rate) + '/hr'} ✎</button>`
                   : ''}
+                ${ev.youtubeVideo
+                  ? `<a href="${escapeHtml(ev.youtubeVideo.url)}" target="_blank" rel="noopener noreferrer" class="badge badge-yt" title="${escapeHtml(ev.youtubeVideo.title)}">▶ Video</a>${!compact ? `<button type="button" data-action="video-link" data-id="${ev.id}" class="badge badge-btn badge-muted" title="Change or unlink video" aria-label="Change linked video">⇄</button>` : ''}`
+                  : (phase === 'completed' && (state.ui.lastYouTubeSyncedAt || (state.youtubeVideos && state.youtubeVideos.length > 0))
+                    ? `<button type="button" data-action="video-link" data-id="${ev.id}" class="badge badge-btn badge-warning" title="No YouTube video matched — tap to link or cancel">No video ?</button>`
+                    : '')}
               </div>
               ${lastMove ? `<div style="font-size:12px; color:var(--info); margin-top:4px;">${E.formatShortDate(lastMove.fromDate)} ${lastMove.fromTime} → ${E.formatShortDate(lastMove.toDate)} ${lastMove.toTime}</div>` : ''}
               ${phase === 'canceled' && ev.cancelReason ? `<div style="font-size:12px; color:var(--error); margin-top:4px;">${escapeHtml(ev.cancelReason)}</div>` : ''}
@@ -1025,6 +1216,8 @@
       if (stFilter !== 'all') {
         if (stFilter === 'moved') {
           if (!ev.movedHistory || ev.movedHistory.length === 0) return false;
+        } else if (stFilter === 'no-video') {
+          if (phase !== 'completed' || ev.youtubeVideo) return false;
         } else if (phase !== stFilter) return false;
       }
       if (q) {
@@ -1041,9 +1234,16 @@
         <div class="card-pad" style="border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:10px;">
           <input id="class-search-input" type="search" value="${escapeHtml(state.ui.classSearch)}" placeholder="Search student or topic..." class="input" />
           <div class="chip-strip">
-            ${[['all', 'All'], ['scheduled', 'Upcoming'], ['completed', 'Done'], ['moved', 'Moved'], ['canceled', 'Canceled']].map(([val, lbl]) => `
-              <button type="button" data-class-status="${val}" class="chip-btn ${stFilter === val ? 'active' : ''}">${lbl}</button>
-            `).join('')}
+            ${(() => {
+              const ytActive = Boolean(state.ui.lastYouTubeSyncedAt || (state.youtubeVideos && state.youtubeVideos.length > 0));
+              const noVidCount = ytActive ? E.getCompletedClassesWithoutVideo(classes, state).length : 0;
+              const chips = [['all', 'All'], ['scheduled', 'Upcoming'], ['completed', 'Done']];
+              if (ytActive) chips.push(['no-video', noVidCount > 0 ? `No video (${noVidCount})` : 'No video']);
+              chips.push(['moved', 'Moved'], ['canceled', 'Canceled']);
+              return chips.map(([val, lbl]) => `
+                <button type="button" data-class-status="${val}" class="chip-btn ${stFilter === val ? 'active' : ''}">${lbl}</button>
+              `).join('');
+            })()}
           </div>
         </div>
 
@@ -1412,6 +1612,76 @@
         })()}
       </section>
 
+      <!-- YouTube Class Recordings -->
+      <section class="card card-pad form-stack" id="youtube-sync-card">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+          <div>
+            <h2 class="card-title">YouTube Class Recordings</h2>
+            <p class="card-sub">Reads your channel's uploads (including <strong>Unlisted</strong>), matches them by student name + date (e.g. "Roni 27.12"), and adds a <strong>▶ Video</strong> link to each class card.</p>
+          </div>
+          <span class="badge ${s.youtubeEnabled && (state.youtubeVideos?.length || hasYouTubeScope()) ? 'badge-success' : 'badge-muted'}">
+            ${s.youtubeChannelTitle ? escapeHtml(s.youtubeChannelTitle) : (s.youtubeEnabled ? 'Enabled' : 'Not Connected')}
+          </span>
+        </div>
+
+        ${youtubeErrorMessage ? `
+          <div class="alert-banner" role="alert" style="display:flex; flex-direction:column; gap:8px;">
+            <div>${escapeHtml(youtubeErrorMessage)}</div>
+            <div><a href="${YOUTUBE_API_ENABLE_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-xs" style="text-decoration:none;">Enable YouTube Data API v3 ↗</a></div>
+          </div>
+        ` : ''}
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <button type="button" id="btn-sync-youtube" class="btn btn-primary btn-sm">
+            ${s.youtubeEnabled ? 'Sync YouTube Now' : 'Connect YouTube Channel'}
+          </button>
+          ${s.youtubeEnabled ? `<button type="button" id="btn-switch-youtube" class="btn btn-secondary btn-sm">Switch Channel</button>` : ''}
+          ${s.youtubeEnabled ? `<button type="button" id="btn-disconnect-youtube" class="btn btn-ghost btn-sm">Disconnect</button>` : ''}
+        </div>
+
+        ${(() => {
+          const vids = state.youtubeVideos || [];
+          const matchedIds = new Set(state.events.filter((e) => e.youtubeVideo).map((e) => e.youtubeVideo.videoId));
+          const unmatched = vids.filter((v) => !matchedIds.has(v.videoId));
+          const syncedAt = state.ui.lastYouTubeSyncedAt ? new Date(state.ui.lastYouTubeSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+          if (vids.length === 0 && !state.ui.lastYouTubeSyncedAt) {
+            return `
+              <div style="font-size:12px; color:var(--ink-muted);">
+                One-time Google Cloud step: enable <strong>YouTube Data API v3</strong> in the same project as your OAuth Client ID.
+                <a href="${YOUTUBE_API_ENABLE_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--link); font-weight:600;">Open API Library ↗</a>
+              </div>
+            `;
+          }
+          return `
+            <div class="subtle-box tabular-nums" style="display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px;">
+              <span><strong>${vids.length}</strong> ${vids.length === 1 ? 'video' : 'videos'} synced</span>
+              <span style="color:var(--success);"><strong>${matchedIds.size}</strong> linked to classes</span>
+              <span style="color:var(--ink-muted);"><strong>${unmatched.length}</strong> unmatched</span>
+              ${syncedAt ? `<span style="color:var(--ink-muted);">Updated ${syncedAt}</span>` : ''}
+            </div>
+            ${unmatched.length > 0 ? `
+              <details style="font-size:12px;">
+                <summary style="cursor:pointer; color:var(--ink-muted); padding:4px 0;">Unmatched uploads (${unmatched.length})</summary>
+                <div style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+                  ${unmatched.slice(0, 20).map((v) => `
+                    <div class="subtle-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                      <div class="min-w-0">
+                        <div style="font-weight:600;" class="truncate">${escapeHtml(v.title)}</div>
+                        <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">
+                          ${v.parsedDate ? `Date: ${E.formatShortDate(v.parsedDate)}` : (v.publishedAt ? `Uploaded ${E.formatShortDate(v.publishedAt.slice(0, 10))}` : '')}
+                          · ${escapeHtml(v.privacyStatus || 'unlisted')}
+                        </div>
+                      </div>
+                      <a href="${escapeHtml(v.url)}" target="_blank" rel="noopener noreferrer" class="badge badge-yt" style="flex-shrink:0;">▶ Watch</a>
+                    </div>
+                  `).join('')}
+                </div>
+              </details>
+            ` : ''}
+          `;
+        })()}
+      </section>
+
       <!-- Students & Rates (one editable rate per student, applied to all their classes) -->
       <section class="card card-pad form-stack" id="students-rates-card">
         <div>
@@ -1489,7 +1759,7 @@
                 <h2 class="card-title">Data &amp; Backup</h2>
                 <p class="card-sub">Export reports or back up your device data.</p>
               </div>
-              <span class="badge badge-muted tabular-nums">v7</span>
+              <span class="badge badge-muted tabular-nums">v8</span>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button type="button" id="btn-export-csv-settings" class="btn btn-secondary btn-sm">Export CSV</button>
@@ -1591,6 +1861,16 @@
             showToast(`Tracking "${ev.student || ev.title}"`, 'Set their rate in Settings → Students & Rates', 'success');
           }
         }
+        else if (a === 'video-link') {
+          const ev = state.events.find((e) => e.id === id);
+          if (ev) openVideoLinkModal(ev);
+        } else if (a === 'review-no-video') {
+          state.ui.tab = 'classes';
+          state.ui.classStatusFilter = 'no-video';
+          saveState();
+          render();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
         else if (a === 'settle-group') openSettleGroupModal(btn.dataset.group, Number(btn.dataset.count), Number(btn.dataset.total));
       });
     });
@@ -1652,6 +1932,49 @@
         availableGoogleCalendars = [];
         render();
         showToast('Disconnected', 'Google Calendar session cleared', 'info');
+      });
+    }
+
+    const ytSyncBtn = main.querySelector('#btn-sync-youtube');
+    if (ytSyncBtn) {
+      ytSyncBtn.addEventListener('click', async () => {
+        try {
+          const res = await syncYouTubeVideos(true, !hasYouTubeScope());
+          showToast(`YouTube synced (${res.channelTitle})`, `${res.totalVideos} videos · ${res.matchedCount} linked to classes`, 'success');
+        } catch (err) {
+          showToast('YouTube sync failed', err.message || String(err), 'error');
+        }
+      });
+    }
+    const ytSwitchBtn = main.querySelector('#btn-switch-youtube');
+    if (ytSwitchBtn) {
+      ytSwitchBtn.addEventListener('click', async () => {
+        clearAccessToken();
+        try {
+          const res = await syncYouTubeVideos(true, true, 'select_account consent');
+          showToast(`Connected ${res.channelTitle}`, `${res.totalVideos} videos · ${res.matchedCount} linked`, 'success');
+        } catch (err) {
+          showToast('YouTube switch failed', err.message || String(err), 'error');
+        }
+      });
+    }
+    const ytDisconnectBtn = main.querySelector('#btn-disconnect-youtube');
+    if (ytDisconnectBtn) {
+      ytDisconnectBtn.addEventListener('click', () => {
+        state.settings.youtubeEnabled = false;
+        state.settings.youtubeChannelId = '';
+        state.settings.youtubeChannelTitle = '';
+        state.settings.youtubeUploadsPlaylistId = '';
+        state.youtubeVideos = [];
+        state.ui.lastYouTubeSyncedAt = null;
+        for (const ev of state.events) {
+          ev.youtubeVideo = null;
+          delete ev.youtubeManualVideoId;
+        }
+        youtubeErrorMessage = '';
+        saveState();
+        render();
+        showToast('YouTube disconnected', 'Cleared synced video links', 'info');
       });
     }
     main.querySelectorAll('[data-cal-mode]').forEach((sel) => {
@@ -1901,7 +2224,7 @@
       }
     });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js?v=7').then((reg) => {
+      navigator.serviceWorker.register('./sw.js?v=8').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     });

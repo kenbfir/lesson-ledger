@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lessonledger-v7';
+const CACHE_NAME = 'lessonledger-v8';
 const CORE_ASSETS = [
   './',
   './index.html',
