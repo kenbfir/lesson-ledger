@@ -188,52 +188,66 @@
     }
   }
 
+  async function refreshGoogleCalendarList(interactive = true) {
+    const data = await fetchGoogleApi('https://www.googleapis.com/calendar/v3/users/me/calendarList', interactive);
+    availableGoogleCalendars = (data.items || []).map((c) => ({
+      id: c.id,
+      summary: c.summaryOverride || c.summary || c.id,
+      primary: Boolean(c.primary),
+      accessRole: c.accessRole || 'reader',
+      selected: c.selected !== false,
+      backgroundColor: c.backgroundColor || '#039BE5'
+    }));
+
+    state.settings.calendarConfigs = state.settings.calendarConfigs || {};
+    for (const cal of availableGoogleCalendars) {
+      const existing = state.settings.calendarConfigs[cal.id];
+      const noise = E.isNoiseCalendar(cal);
+      if (!existing) {
+        let initialMode = 'personal'; // auto-track all real calendars (blue + brown) by event/student name!
+        if (noise || cal.selected === false) {
+          initialMode = 'ignore';
+        } else if (cal.id === state.settings.employerGoogleCalendarId) {
+          initialMode = 'employer';
+        }
+        state.settings.calendarConfigs[cal.id] = {
+          id: cal.id,
+          summary: cal.summary,
+          backgroundColor: cal.backgroundColor,
+          primary: cal.primary,
+          accessRole: cal.accessRole,
+          mode: initialMode,
+          userSetMode: false,
+          hourlyRate: initialMode === 'employer' ? (Number(state.settings.employerHourlyRate) || 0) : 0
+        };
+      } else {
+        existing.summary = cal.summary;
+        existing.backgroundColor = cal.backgroundColor;
+        existing.primary = cal.primary;
+        existing.accessRole = cal.accessRole;
+        if (cal.accessRole === 'freeBusyReader' && !existing.userSetMode) {
+          existing.mode = 'ignore';
+        }
+      }
+    }
+
+    const personalCfg = Object.values(state.settings.calendarConfigs).find((c) => c.mode === 'personal');
+    if (personalCfg) {
+      state.settings.personalGoogleCalendarId = personalCfg.id;
+      state.settings.personalCalendarName = personalCfg.summary;
+      state.settings.personalCalendarColorHex = personalCfg.backgroundColor;
+    }
+    return availableGoogleCalendars;
+  }
+
   async function connectGoogleCalendars() {
     gcalErrorMessage = '';
     try {
-      const data = await fetchGoogleApi('https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader', true);
-      availableGoogleCalendars = (data.items || []).map((c) => ({
-        id: c.id,
-        summary: c.summary || c.id,
-        primary: Boolean(c.primary),
-        backgroundColor: c.backgroundColor || '#039BE5'
-      }));
-
-      state.settings.calendarConfigs = state.settings.calendarConfigs || {};
-      for (const cal of availableGoogleCalendars) {
-        const existing = state.settings.calendarConfigs[cal.id];
-        if (!existing) {
-          let initialMode = 'ignore';
-          if (cal.id === state.settings.personalGoogleCalendarId || (!state.settings.personalGoogleCalendarId && cal.primary)) {
-            initialMode = 'personal';
-          } else if (cal.id === state.settings.employerGoogleCalendarId) {
-            initialMode = 'employer';
-          }
-          state.settings.calendarConfigs[cal.id] = {
-            id: cal.id,
-            summary: cal.summary,
-            backgroundColor: cal.backgroundColor,
-            primary: cal.primary,
-            mode: initialMode,
-            hourlyRate: initialMode === 'employer' ? (Number(state.settings.employerHourlyRate) || 0) : 0
-          };
-        } else {
-          existing.summary = cal.summary;
-          existing.backgroundColor = cal.backgroundColor;
-          existing.primary = cal.primary;
-        }
-      }
-
-      const personalCfg = Object.values(state.settings.calendarConfigs).find((c) => c.mode === 'personal');
-      if (personalCfg) {
-        state.settings.personalGoogleCalendarId = personalCfg.id;
-        state.settings.personalCalendarName = personalCfg.summary;
-        state.settings.personalCalendarColorHex = personalCfg.backgroundColor;
-      }
-
+      const cals = await refreshGoogleCalendarList(true);
       saveState();
       render();
-      showToast('Google Calendar connected', `Found ${availableGoogleCalendars.length} calendars. Pick each calendar's role below and tap Sync Now.`, 'success');
+      // Immediately sync all enabled calendars so every class (including synced third-party calendars) appears in 1 tap!
+      await syncFromLiveGoogleCalendars(true);
     } catch (err) {
       gcalErrorMessage = err.message || String(err);
       render();
@@ -241,45 +255,63 @@
     }
   }
 
-  async function syncFromLiveGoogleCalendars() {
+  async function syncFromLiveGoogleCalendars(skipListRefresh = false) {
     gcalErrorMessage = '';
-    const configs = Object.values(state.settings.calendarConfigs || {}).filter((c) => c && c.mode && c.mode !== 'ignore');
-
-    // Backward-compatible fallback if user hadn't refreshed calendar list yet
-    const targets = configs.length > 0
-      ? configs.map((c) => ({ role: c.mode === 'employer' ? 'employer' : 'personal', calId: c.id, summary: c.summary, backgroundColor: c.backgroundColor }))
-      : [
-          ...(state.settings.personalGoogleCalendarId ? [{ role: 'personal', calId: state.settings.personalGoogleCalendarId, summary: state.settings.personalCalendarName, backgroundColor: state.settings.personalCalendarColorHex }] : []),
-          ...(state.settings.employerGoogleCalendarId && state.settings.employerGoogleCalendarId !== state.settings.personalGoogleCalendarId ? [{ role: 'employer', calId: state.settings.employerGoogleCalendarId, summary: state.settings.employerCalendarName, backgroundColor: state.settings.employerCalendarColorHex }] : [])
-        ];
-
-    if (targets.length === 0) {
-      showToast('Select at least one calendar', 'Set your calendars to Personal or Fixed Rate under Settings.', 'warning');
-      state.ui.tab = 'settings';
-      render();
-      return;
-    }
-
-    const now = new Date();
-    const timeMin = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString();
-    const timeMax = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59).toISOString();
-
     try {
+      // Always discover any newly synced/shared calendars if calendarList wasn't loaded this session yet
+      if (!skipListRefresh && availableGoogleCalendars.length === 0) {
+        await refreshGoogleCalendarList(true);
+      }
+
+      const configs = Object.values(state.settings.calendarConfigs || {}).filter(
+        (c) => c && c.mode && c.mode !== 'ignore' && c.accessRole !== 'freeBusyReader'
+      );
+
+      const targets = configs.length > 0
+        ? configs.map((c) => ({ role: c.mode === 'employer' ? 'employer' : 'personal', calId: c.id, summary: c.summary, backgroundColor: c.backgroundColor }))
+        : [
+            ...(state.settings.personalGoogleCalendarId ? [{ role: 'personal', calId: state.settings.personalGoogleCalendarId, summary: state.settings.personalCalendarName, backgroundColor: state.settings.personalCalendarColorHex }] : []),
+            ...(state.settings.employerGoogleCalendarId && state.settings.employerGoogleCalendarId !== state.settings.personalGoogleCalendarId ? [{ role: 'employer', calId: state.settings.employerGoogleCalendarId, summary: state.settings.employerCalendarName, backgroundColor: state.settings.employerCalendarColorHex }] : [])
+          ];
+
+      if (targets.length === 0) {
+        showToast('Select at least one calendar', 'Enable your calendars under Settings → Google Calendar Sync.', 'warning');
+        state.ui.tab = 'settings';
+        render();
+        return;
+      }
+
+      const now = new Date();
+      const timeMin = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString();
+      const timeMax = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59).toISOString();
+
       const totals = { addedTracked: 0, ignoredPersonal: 0, movedCount: 0, canceledCount: 0, restoredCount: 0 };
+      const failedCals = [];
 
       for (const target of targets) {
-        const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(target.calId)}/events?singleEvents=true&orderBy=startTime&maxResults=250&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}`;
-        const data = await fetchGoogleApi(url, true);
-        const diff = E.reconcileGoogleCalendarSync(state, target.role, data.items || [], timeMin, timeMax, now, {
-          calendarId: target.calId,
-          summary: target.summary,
-          backgroundColor: target.backgroundColor
-        });
-        totals.addedTracked += diff.addedTracked;
-        totals.ignoredPersonal += diff.ignoredPersonal;
-        totals.movedCount += diff.movedCount;
-        totals.canceledCount += diff.canceledCount;
-        totals.restoredCount += diff.restoredCount;
+        try {
+          const allItems = [];
+          let pageToken = '';
+          for (let page = 0; page < 3; page++) {
+            const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(target.calId)}/events?singleEvents=true&orderBy=startTime&maxResults=250&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
+            const data = await fetchGoogleApi(url, true);
+            allItems.push(...(data.items || []));
+            if (!data.nextPageToken) break;
+            pageToken = data.nextPageToken;
+          }
+          const diff = E.reconcileGoogleCalendarSync(state, target.role, allItems, timeMin, timeMax, now, {
+            calendarId: target.calId,
+            summary: target.summary,
+            backgroundColor: target.backgroundColor
+          });
+          totals.addedTracked += diff.addedTracked;
+          totals.ignoredPersonal += diff.ignoredPersonal;
+          totals.movedCount += diff.movedCount;
+          totals.canceledCount += diff.canceledCount;
+          totals.restoredCount += diff.restoredCount;
+        } catch (calErr) {
+          failedCals.push(target.summary || target.calId);
+        }
       }
 
       let ytSummary = '';
@@ -294,10 +326,15 @@
 
       saveState();
       render();
+      const syncedCount = targets.length - failedCals.length;
+      if (failedCals.length > 0) {
+        gcalErrorMessage = `Could not read events from: ${failedCals.join(', ')}. Make sure you have "See all event details" access.`;
+        render();
+      }
       showToast(
-        `Synced ${targets.length} ${targets.length === 1 ? 'calendar' : 'calendars'}${state.settings.youtubeEnabled && !ytSummary.includes('attention') ? ' + YouTube' : ''}`,
+        `Synced ${syncedCount} ${syncedCount === 1 ? 'calendar' : 'calendars'}${state.settings.youtubeEnabled && !ytSummary.includes('attention') ? ' + YouTube' : ''}`,
         `${totals.addedTracked} new · ${totals.movedCount} moved · ${totals.canceledCount} canceled${ytSummary}`,
-        'success'
+        failedCals.length > 0 ? 'warning' : 'success'
       );
     } catch (err) {
       gcalErrorMessage = err.message || String(err);
@@ -1007,13 +1044,24 @@
     const name = String(ev.student || ev.title || '').trim();
     const key = name.toLowerCase();
     const current = (state.settings.studentRates || []).find((r) => String(r.studentName || '').trim().toLowerCase() === key);
+    const groups = state.settings.rateGroups || [];
+    const currentGroupId = (current && current.groupId && E.findRateGroup(state.settings, current.groupId)) ? current.groupId : '';
     const count = state.events.filter((e) => E.getStudentKey(e) === key).length;
     openModal(`Rate for ${name}`, `
       <form id="student-rate-form" class="form-stack">
-        <p style="font-size:13px; color:var(--ink-muted); margin:0;">Applies to all ${count} ${count === 1 ? 'class' : 'classes'} of this student — past, upcoming and canceled.</p>
-        <label class="field">
+        <p style="font-size:13px; color:var(--ink-muted); margin:0;">Applies to all ${count} ${count === 1 ? 'class' : 'classes'} named "${escapeHtml(name)}" — past, upcoming and canceled.</p>
+        ${groups.length > 0 ? `
+          <label class="field">
+            <span class="field-label">Rate Group</span>
+            <select name="groupId" id="modal-rate-group" class="select">
+              <option value="" ${!currentGroupId ? 'selected' : ''}>Custom hourly rate</option>
+              ${groups.map((g) => `<option value="${escapeHtml(g.id)}" ${currentGroupId === g.id ? 'selected' : ''}>${escapeHtml(g.name)} (${E.formatILS(g.rate)}/hr)</option>`).join('')}
+            </select>
+          </label>
+        ` : ''}
+        <label class="field" id="modal-custom-rate-wrap">
           <span class="field-label">Hourly rate (₪/hr)</span>
-          <input name="rate" type="number" min="0" step="5" inputmode="decimal" class="input" value="${current ? Number(current.rate) : ''}" placeholder="e.g., 180" required />
+          <input name="rate" type="number" min="0" step="5" inputmode="decimal" class="input" value="${!currentGroupId && current && current.rate !== null && current.rate !== undefined ? Number(current.rate) : ''}" placeholder="e.g., 180" ${currentGroupId ? '' : 'required'} />
         </label>
         <div class="modal-foot">
           <button type="button" data-not-class class="btn btn-danger-ghost btn-sm">Not a class</button>
@@ -1022,15 +1070,35 @@
         </div>
       </form>
     `, (root) => {
+      const grpSel = root.querySelector('#modal-rate-group');
+      const rateWrap = root.querySelector('#modal-custom-rate-wrap');
       const inp = root.querySelector('input[name="rate"]');
-      setTimeout(() => inp.focus(), 50);
+      const syncVis = () => {
+        const usingGroup = Boolean(grpSel && grpSel.value);
+        rateWrap.style.display = usingGroup ? 'none' : 'flex';
+        inp.required = !usingGroup;
+      };
+      if (grpSel) grpSel.addEventListener('change', syncVis);
+      syncVis();
+      if (!currentGroupId) setTimeout(() => inp.focus(), 50);
+
       root.querySelector('#student-rate-form').addEventListener('submit', (e) => {
         e.preventDefault();
-        E.upsertStudentRate(state.settings, name, inp.value);
-        saveState();
-        render();
-        closeModal();
-        showToast(`${name}: ${E.formatILS(Number(inp.value) || 0)}/hr`, `Applied to ${count} ${count === 1 ? 'class' : 'classes'}`, 'success');
+        const gid = grpSel ? grpSel.value : '';
+        if (gid) {
+          const grp = E.findRateGroup(state.settings, gid);
+          E.assignStudentToGroup(state.settings, name, gid);
+          saveState();
+          render();
+          closeModal();
+          showToast(`${name} → ${grp ? grp.name : 'Group'}`, `${grp ? E.formatILS(grp.rate) + '/hr · ' : ''}Applied to ${count} ${count === 1 ? 'class' : 'classes'}`, 'success');
+        } else {
+          E.upsertStudentRate(state.settings, name, inp.value);
+          saveState();
+          render();
+          closeModal();
+          showToast(`${name}: ${E.formatILS(Number(inp.value) || 0)}/hr`, `Applied to ${count} ${count === 1 ? 'class' : 'classes'}`, 'success');
+        }
       });
       root.querySelector('[data-not-class]').addEventListener('click', () => {
         E.setStudentIgnored(state.settings, name, true);
@@ -1138,7 +1206,6 @@
 
   function renderClassCard(ev, compact = false) {
     const phase = E.getClassPhase(ev);
-    const color = E.getColorMeta(ev.colorId, state.settings, ev);
     const price = E.getClassPrice(ev, state.settings);
     const rateInfo = E.getHourlyRateInfo(ev, state.settings);
     const effectiveRole = E.getEffectiveCalendarRole(ev, state.settings);
@@ -1164,20 +1231,16 @@
       <div class="class-card">
         <div class="class-card-top">
           <div class="class-card-left">
-            <span class="color-dot" style="background:${color.hex};" title="${escapeHtml(color.name)}"></span>
             <div class="min-w-0">
               <div class="row-title ${phase === 'canceled' ? 'canceled' : ''}">${escapeHtml(ev.title)}</div>
               <div class="row-meta tabular-nums">
                 <span>${E.formatShortDate(ev.date)} · ${ev.startTime}–${E.addMinutesToTime(ev.startTime, ev.durationMin)} (${ev.durationMin}m)</span>
-                ${!compact && effectiveRole !== 'personal' ? `<span>${E.formatILS(rateInfo.rate)}/hr</span>` : ''}
               </div>
               <div class="row-badges">
                 ${statusBadge}
                 <span class="badge ${effectiveRole === 'employer' ? 'badge-info' : 'badge-muted'}">${escapeHtml(calLabel)}</span>
                 ${moved ? `<span class="badge badge-info">Moved</span>` : ''}
-                ${effectiveRole === 'personal' && !rateInfo.source.startsWith('Invited')
-                  ? `<button type="button" data-action="edit-student-rate" data-id="${ev.id}" class="badge badge-btn ${rateInfo.needsRate ? 'badge-warning' : 'badge-muted'}" title="Edit rate for all of ${escapeHtml(ev.student || ev.title)}'s classes">${rateInfo.needsRate ? 'Set rate' : E.formatILS(rateInfo.rate) + '/hr'} ✎</button>`
-                  : ''}
+                <button type="button" data-action="edit-student-rate" data-id="${ev.id}" class="badge badge-btn ${rateInfo.needsRate ? 'badge-warning' : (rateInfo.isGroup ? 'badge-info' : 'badge-muted')}" title="Edit rate or group for all of ${escapeHtml(ev.student || ev.title)}'s classes">${rateInfo.needsRate ? 'Set rate' : (rateInfo.isGroup ? escapeHtml(rateInfo.source) + ' · ' : '') + E.formatILS(rateInfo.rate) + '/hr'} ✎</button>
                 ${ev.youtubeVideo
                   ? `<a href="${escapeHtml(ev.youtubeVideo.url)}" target="_blank" rel="noopener noreferrer" class="badge badge-yt" title="${escapeHtml(ev.youtubeVideo.title)}">▶ Video</a>${!compact ? `<button type="button" data-action="video-link" data-id="${ev.id}" class="badge badge-btn badge-muted" title="Change or unlink video" aria-label="Change linked video">⇄</button>` : ''}`
                   : (phase === 'completed' && (state.ui.lastYouTubeSyncedAt || (state.youtubeVideos && state.youtubeVideos.length > 0))
@@ -1263,12 +1326,9 @@
           </button>
           ${state.ui.showIgnoredEvents ? `
             <div class="list-divide" style="border-top:1px solid var(--border);">
-              ${ignored.map((ev) => {
-                const c = E.getColorMeta(ev.colorId, state.settings);
-                return `
+              ${ignored.map((ev) => `
                   <div style="padding:10px 15px; display:flex; justify-content:space-between; align-items:center; gap:10px; font-size:12px; color:var(--ink-muted);">
                     <div style="display:flex; align-items:center; gap:8px; min-width:0;">
-                      <span class="color-dot" style="background:${c.hex}; margin-top:0;"></span>
                       <span class="truncate">${escapeHtml(ev.title)}</span>
                     </div>
                     <span style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
@@ -1276,8 +1336,7 @@
                       <button type="button" data-action="track-student" data-id="${ev.id}" class="btn btn-ghost btn-xs">Track</button>
                     </span>
                   </div>
-                `;
-              }).join('')}
+              `).join('')}
             </div>
           ` : ''}
         </section>
@@ -1290,10 +1349,11 @@
     const unpaidMap = new Map();
     for (const ev of completed) {
       if (ev.paymentStatus !== 'unpaid') continue;
-      const key = ev.calendar === 'employer' ? '__employer__' : (ev.student || ev.title);
-      const label = ev.calendar === 'employer' ? state.settings.employerCalendarName : key;
+      const isEmp = E.getEffectiveCalendarRole(ev, state.settings) === 'employer';
+      const key = isEmp ? '__employer__' : (ev.student || ev.title);
+      const label = isEmp ? state.settings.employerCalendarName : key;
       if (!unpaidMap.has(key)) {
-        unpaidMap.set(key, { key, label, isEmployer: ev.calendar === 'employer', classes: [], totalILS: 0 });
+        unpaidMap.set(key, { key, label, isEmployer: isEmp, classes: [], totalILS: 0 });
       }
       const g = unpaidMap.get(key);
       g.classes.push(ev);
@@ -1525,42 +1585,43 @@
           return `
             <div style="padding-top:10px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:8px;">
               <div style="font-size:12px; color:var(--ink-muted);">
-                <strong style="color:var(--ink);">Your Google Calendars</strong> — match each calendar by its color dot (e.g., set your personal calendar to <strong>Personal</strong> and your third-party calendar to <strong>Third-Party / Fixed Rate</strong>):
+                <strong style="color:var(--ink);">Your Google Calendars</strong> — all your calendars (including synced third-party calendars) are tracked automatically by event name. You can also set a single fixed rate for a whole calendar or ignore holidays:
               </div>
               ${calList.map((cal) => {
                 const evCount = state.events.filter((e) => e.googleCalendarId === cal.id).length;
+                const isFreeBusy = cal.accessRole === 'freeBusyReader';
                 return `
                   <div class="color-rule-card">
                     <div class="color-rule-head">
-                      <div style="display:flex; align-items:center; gap:9px; min-width:0;">
-                        <span style="width:18px; height:18px; border-radius:999px; background:${escapeHtml(cal.backgroundColor || '#039BE5')}; display:inline-block; flex-shrink:0; border:1px solid rgba(0,0,0,0.18);"></span>
-                        <div class="min-w-0">
-                          <div style="font-weight:600; font-size:13px;" class="truncate">${escapeHtml(cal.summary)}${cal.primary ? ' (Primary)' : ''}</div>
-                          ${evCount > 0 ? `<div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${evCount} synced ${evCount === 1 ? 'event' : 'events'}</div>` : ''}
+                      <div class="min-w-0">
+                        <div style="font-weight:600; font-size:13px;" class="truncate">${escapeHtml(cal.summary)}${cal.primary ? ' (Primary)' : ''}</div>
+                        <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">
+                          ${isFreeBusy ? 'Shared as Free/Busy only — ask owner for "See all event details"' : (evCount > 0 ? `${evCount} synced ${evCount === 1 ? 'event' : 'events'}` : 'Ready to sync')}
                         </div>
                       </div>
-                      <span class="badge ${cal.mode === 'employer' ? 'badge-info' : cal.mode === 'personal' ? 'badge-success' : 'badge-muted'}">
-                        ${cal.mode === 'employer' ? 'Fixed Rate' : cal.mode === 'personal' ? 'By Student' : 'Ignored'}
+                      <span class="badge ${isFreeBusy ? 'badge-warning' : (cal.mode === 'employer' ? 'badge-info' : cal.mode === 'personal' ? 'badge-success' : 'badge-muted')}">
+                        ${isFreeBusy ? 'Free/Busy' : (cal.mode === 'employer' ? 'Fixed Rate' : cal.mode === 'personal' ? 'Tracking' : 'Ignored')}
                       </span>
                     </div>
-                    <div class="color-rule-inputs" style="${cal.mode === 'employer' ? '' : 'grid-template-columns:1fr;'}">
-                      <select data-cal-mode="${escapeHtml(cal.id)}" class="select" style="min-height:36px; font-size:13px;" aria-label="Role for ${escapeHtml(cal.summary)}">
-                        <option value="ignore" ${cal.mode === 'ignore' ? 'selected' : ''}>Ignore this calendar</option>
-                        <option value="personal" ${cal.mode === 'personal' ? 'selected' : ''}>Personal (track by student)</option>
-                        <option value="employer" ${cal.mode === 'employer' ? 'selected' : ''}>Third-Party / Fixed Rate (all events)</option>
-                      </select>
-                      ${cal.mode === 'employer' ? `
-                        <div class="rate-input-wrap">
-                          <span class="rate-unit">₪</span>
-                          <input type="number" min="0" step="5" data-cal-rate="${escapeHtml(cal.id)}" value="${cal.hourlyRate || ''}" placeholder="0" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(cal.summary)}" />
-                          <span class="rate-unit">/h</span>
-                        </div>
-                      ` : ''}
-                    </div>
+                    ${!isFreeBusy ? `
+                      <div class="color-rule-inputs" style="${cal.mode === 'employer' ? '' : 'grid-template-columns:1fr;'}">
+                        <select data-cal-mode="${escapeHtml(cal.id)}" class="select" style="min-height:36px; font-size:13px;" aria-label="Mode for ${escapeHtml(cal.summary)}">
+                          <option value="personal" ${cal.mode === 'personal' ? 'selected' : ''}>Track by student / rate group</option>
+                          <option value="employer" ${cal.mode === 'employer' ? 'selected' : ''}>Fixed rate for whole calendar</option>
+                          <option value="ignore" ${cal.mode === 'ignore' ? 'selected' : ''}>Ignore this calendar</option>
+                        </select>
+                        ${cal.mode === 'employer' ? `
+                          <div class="rate-input-wrap">
+                            <span class="rate-unit">₪</span>
+                            <input type="number" min="0" step="5" data-cal-rate="${escapeHtml(cal.id)}" value="${cal.hourlyRate || ''}" placeholder="0" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(cal.summary)}" />
+                            <span class="rate-unit">/h</span>
+                          </div>
+                        ` : ''}
+                      </div>
+                    ` : ''}
                   </div>
                 `;
-              }).join('')}
-            </div>
+              }).join('')}            </div>
           `;
         })()}
 
@@ -1682,38 +1743,100 @@
         })()}
       </section>
 
-      <!-- Students & Rates (one editable rate per student, applied to all their classes) -->
+      <!-- Rate Groups + Students & Event Rates (colors ignored completely) -->
       <section class="card card-pad form-stack" id="students-rates-card">
         <div>
-          <h2 class="card-title">Students &amp; Rates</h2>
-          <p class="card-sub">Every event in your personal calendar is grouped by student name (the event title). Set each student's ₪/hr once — it applies to all of their classes. Mark non-class events (e.g. "Dentist") as <strong>Not a class</strong>.</p>
+          <h2 class="card-title">Rate Groups &amp; Students</h2>
+          <p class="card-sub">Colors are ignored completely. Every event across your active calendars is grouped by name. Assign each student to a <strong>Rate Group</strong> (e.g. "Third-Party" or "5-Unit") or type an individual ₪/hr. Mark non-class events as <strong>Not a class</strong>.</p>
         </div>
+
+        <!-- Rate Groups Subsection -->
+        <div style="display:flex; flex-direction:column; gap:8px; padding-bottom:12px; border-bottom:1px solid var(--border);">
+          <div style="font-size:12px; font-weight:700; color:var(--ink);">Rate Groups</div>
+          ${(s.rateGroups || []).length > 0 ? `
+            <div style="display:flex; flex-direction:column; gap:6px;">
+              ${(s.rateGroups || []).map((g) => {
+                const members = (s.studentRates || []).filter((r) => r.groupId === g.id).length;
+                return `
+                  <div class="color-rule-card">
+                    <div class="color-rule-head">
+                      <div class="min-w-0">
+                        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                          <strong style="font-size:13px;" class="truncate">${escapeHtml(g.name)}</strong>
+                          ${g.isEmployer ? `<span class="badge badge-info">Third-Party</span>` : ''}
+                        </div>
+                        <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${members} ${members === 1 ? 'student' : 'students'}</div>
+                      </div>
+                      <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                        <div class="rate-input-wrap" style="width:112px;">
+                          <span class="rate-unit">₪</span>
+                          <input type="number" min="0" step="5" inputmode="decimal" data-group-rate="${escapeHtml(g.id)}" value="${g.rate || ''}" placeholder="0" class="tabular-nums" aria-label="Hourly rate for group ${escapeHtml(g.name)}" />
+                          <span class="rate-unit">/h</span>
+                        </div>
+                        <button type="button" data-delete-group="${escapeHtml(g.id)}" class="btn btn-ghost btn-xs" title="Delete group" aria-label="Delete group ${escapeHtml(g.name)}">✕</button>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : `<div style="font-size:12px; color:var(--ink-muted);">Create a group (e.g. "Third-Party" at ₪140/hr) to price multiple students together.</div>`}
+          <form id="add-rate-group-form" style="display:flex; flex-direction:column; gap:8px;">
+            <div class="form-grid-3">
+              <input name="groupName" type="text" required placeholder="Group name (e.g. Third-Party)" class="input" />
+              <input name="groupRate" type="number" min="0" step="5" required placeholder="₪/hr" class="input tabular-nums" />
+              <button type="submit" class="btn btn-secondary btn-sm">Add Group</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--ink-muted); cursor:pointer;">
+              <input type="checkbox" name="isEmployer" style="width:16px; height:16px; accent-color:var(--primary);" />
+              <span>Count this group as Third-Party / Employer payout</span>
+            </label>
+          </form>
+        </div>
+
+        <!-- Students / Events List -->
+        <div style="font-size:12px; font-weight:700; color:var(--ink);">Students &amp; Events</div>
         ${(() => {
           const students = E.getDetectedStudents(state);
           const active = students.filter((st) => !st.ignored);
           const hidden = students.filter((st) => st.ignored);
+          const groups = s.rateGroups || [];
           if (students.length === 0) {
-            return `<div class="subtle-box" style="font-size:12px; color:var(--ink-muted);">No students yet. Connect Google Calendar and tap Sync — your students will appear here automatically.</div>`;
+            return `<div class="subtle-box" style="font-size:12px; color:var(--ink-muted);">No events synced yet. Connect Google Calendar and tap Sync — every student/event across all your calendars will appear here.</div>`;
           }
-          const row = (st) => `
-            <div class="color-rule-card" ${!st.ignored && st.customRate === null && st.classCount > 0 && !(Number(s.defaultPrivateRate) > 0) ? 'style="border-color:var(--warning);"' : ''}>
+          const row = (st) => {
+            const calSub = st.calendarNames && st.calendarNames.length ? ` · ${escapeHtml(st.calendarNames.join(', '))}` : '';
+            const inheritedHint = !st.groupId && st.customRate === null && !st.needsRate && st.effectiveRate > 0 ? ` · ${E.formatILS(st.effectiveRate)}/hr (${escapeHtml(st.rateSource)})` : '';
+            return `
+            <div class="color-rule-card" ${!st.ignored && st.needsRate && st.classCount > 0 ? 'style="border-color:var(--warning);"' : ''}>
               <div class="color-rule-head">
                 <div class="min-w-0">
                   <div style="font-weight:600; font-size:14px;" class="truncate">${escapeHtml(st.studentName)}</div>
-                  <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${st.classCount} ${st.classCount === 1 ? 'class' : 'classes'}${st.upcomingCount ? ` · ${st.upcomingCount} upcoming` : ''}</div>
+                  <div style="font-size:11px; color:var(--ink-muted);" class="tabular-nums">${st.classCount} ${st.classCount === 1 ? 'class' : 'classes'}${st.upcomingCount ? ` · ${st.upcomingCount} upcoming` : ''}${calSub}${inheritedHint}</div>
                 </div>
                 ${st.ignored
                   ? `<button type="button" data-student-ignore="${escapeHtml(st.studentName)}" data-ignore-value="0" class="btn btn-secondary btn-xs">Track</button>`
                   : `<div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-                      <div class="rate-input-wrap" style="width:118px;">
-                        <span class="rate-unit">₪</span>
-                        <input type="number" min="0" step="5" inputmode="decimal" data-student-rate="${escapeHtml(st.studentName)}" value="${st.customRate !== null ? st.customRate : ''}" placeholder="${Number(s.defaultPrivateRate) > 0 ? s.defaultPrivateRate : 'rate'}" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(st.studentName)}" />
-                        <span class="rate-unit">/h</span>
-                      </div>
+                      ${!st.groupId ? `
+                        <div class="rate-input-wrap" style="width:112px;">
+                          <span class="rate-unit">₪</span>
+                          <input type="number" min="0" step="5" inputmode="decimal" data-student-rate="${escapeHtml(st.studentName)}" value="${st.customRate !== null ? st.customRate : ''}" placeholder="${st.effectiveRate > 0 ? st.effectiveRate : 'rate'}" class="tabular-nums" aria-label="Hourly rate for ${escapeHtml(st.studentName)}" />
+                          <span class="rate-unit">/h</span>
+                        </div>
+                      ` : `<span class="badge badge-info tabular-nums">${E.formatILS(st.effectiveRate)}/hr</span>`}
                       <button type="button" data-student-ignore="${escapeHtml(st.studentName)}" data-ignore-value="1" class="btn btn-ghost btn-xs" title="Not a class" aria-label="Mark ${escapeHtml(st.studentName)} as not a class">✕</button>
                     </div>`}
               </div>
+              ${!st.ignored && groups.length > 0 ? `
+                <div style="margin-top:6px;">
+                  <select data-student-group="${escapeHtml(st.studentName)}" class="select" style="min-height:34px; font-size:12px;" aria-label="Rate group for ${escapeHtml(st.studentName)}">
+                    <option value="" ${!st.groupId ? 'selected' : ''}>Custom rate (per student)</option>
+                    ${groups.map((g) => `<option value="${escapeHtml(g.id)}" ${st.groupId === g.id ? 'selected' : ''}>Group: ${escapeHtml(g.name)} (${E.formatILS(g.rate)}/hr)</option>`).join('')}
+                  </select>
+                </div>
+              ` : ''}
             </div>`;
+          };
           return `
             <div style="display:flex; flex-direction:column; gap:8px;">${active.map(row).join('')}</div>
             ${hidden.length ? `
@@ -1759,7 +1882,7 @@
                 <h2 class="card-title">Data &amp; Backup</h2>
                 <p class="card-sub">Export reports or back up your device data.</p>
               </div>
-              <span class="badge badge-muted tabular-nums">v8</span>
+              <span class="badge badge-muted tabular-nums">v9</span>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button type="button" id="btn-export-csv-settings" class="btn btn-secondary btn-sm">Export CSV</button>
@@ -1924,7 +2047,7 @@
     const connectBtn = main.querySelector('#btn-connect-gcal');
     if (connectBtn) connectBtn.addEventListener('click', connectGoogleCalendars);
     const liveSyncBtn = main.querySelector('#btn-live-sync');
-    if (liveSyncBtn) liveSyncBtn.addEventListener('click', syncFromLiveGoogleCalendars);
+    if (liveSyncBtn) liveSyncBtn.addEventListener('click', () => syncFromLiveGoogleCalendars(false));
     const disconnectBtn = main.querySelector('#btn-disconnect-gcal');
     if (disconnectBtn) {
       disconnectBtn.addEventListener('click', () => {
@@ -1983,6 +2106,7 @@
         const cfg = state.settings.calendarConfigs && state.settings.calendarConfigs[cid];
         if (!cfg) return;
         cfg.mode = sel.value;
+        cfg.userSetMode = true;
         if (cfg.mode === 'personal') {
           state.settings.personalGoogleCalendarId = cfg.id;
           state.settings.personalCalendarName = cfg.summary;
@@ -2034,6 +2158,58 @@
           saveState();
           render();
           showToast('Organizer rate updated', `${E.formatILS(state.settings.organizerRates[email].rate)}/hr`, 'success');
+        }
+      });
+    });
+
+    const addGroupForm = main.querySelector('#add-rate-group-form');
+    if (addGroupForm) {
+      addGroupForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const name = String(fd.get('groupName') || '').trim();
+        const rate = Math.max(0, Number(fd.get('groupRate')) || 0);
+        const isEmployer = fd.get('isEmployer') === 'on';
+        if (!name) return;
+        E.upsertRateGroup(state.settings, { name, rate, isEmployer });
+        saveState();
+        render();
+        showToast(`Group added: ${name}`, `${E.formatILS(rate)}/hr — assign students below`, 'success');
+      });
+    }
+    main.querySelectorAll('[data-group-rate]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const gid = inp.dataset.groupRate;
+        const grp = E.findRateGroup(state.settings, gid);
+        if (!grp) return;
+        grp.rate = Math.max(0, Number(inp.value) || 0);
+        saveState();
+        render();
+        showToast(`${grp.name}: ${E.formatILS(grp.rate)}/hr`, 'Updated all students in this group', 'success');
+      });
+    });
+    main.querySelectorAll('[data-delete-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gid = btn.dataset.deleteGroup;
+        const grp = E.findRateGroup(state.settings, gid);
+        E.deleteRateGroup(state.settings, gid);
+        saveState();
+        render();
+        showToast(`Deleted group${grp ? ': ' + grp.name : ''}`, 'Assigned students returned to custom rate', 'info');
+      });
+    });
+    main.querySelectorAll('[data-student-group]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const name = sel.dataset.studentGroup;
+        const gid = sel.value;
+        E.assignStudentToGroup(state.settings, name, gid || null);
+        saveState();
+        render();
+        if (gid) {
+          const grp = E.findRateGroup(state.settings, gid);
+          showToast(`${name} → ${grp ? grp.name : 'Group'}`, grp ? `${E.formatILS(grp.rate)}/hr` : '', 'success');
+        } else {
+          showToast(`${name}: custom rate`, 'Enter a custom ₪/hr next to the student', 'info');
         }
       });
     });
@@ -2205,7 +2381,6 @@
     }
     if ((state.settings.googleClientId || '').trim()) {
       await connectGoogleCalendars();
-      if (hasValidAccessToken()) await syncFromLiveGoogleCalendars();
       return;
     }
     state.ui.tab = 'settings';
@@ -2224,7 +2399,7 @@
       }
     });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js?v=8').then((reg) => {
+      navigator.serviceWorker.register('./sw.js?v=9').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     });

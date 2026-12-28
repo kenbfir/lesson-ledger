@@ -18,7 +18,8 @@ test('createCleanState starts completely blank with zero mock data, colors, or e
   assert.equal(s.settings.employerHourlyRate, 0);
   assert.equal(s.settings.defaultPrivateRate, 0);
   assert.equal(s.settings.ignoredStudents.length, 0);
-  assert.equal(s.schemaVersion, 8);
+  assert.equal(s.schemaVersion, 9);
+  assert.equal(s.settings.rateGroups.length, 0);
   assert.equal(s.youtubeVideos.length, 0);
 });
 
@@ -44,7 +45,7 @@ test('migrateAndSanitizeState strips legacy sample data and untouched example co
   };
 
   const clean = E.migrateAndSanitizeState(legacyV2, NOW);
-  assert.equal(clean.schemaVersion, 8);
+  assert.equal(clean.schemaVersion, 9);
   assert.equal(clean.settings.employerHourlyRate, 0);
   assert.equal(clean.settings.defaultPrivateRate, 0);
   assert.equal(clean.settings.googleClientId, 'my-client-id.apps.googleusercontent.com');
@@ -95,8 +96,11 @@ test('Personal calendar tracks ALL timed events by student regardless of color; 
   assert.equal(gal.classCount, 2);
   assert.equal(gal.customRate, 220);
   assert.equal(students.find((x) => x.studentName === 'Dentist').ignored, true);
-  // employer students are not listed (they use the fixed rate)
-  assert.ok(!students.some((x) => x.studentName === 'Student Center A'));
+  // employer calendar students are also listed (with their inherited fixed rate, no needsRate nag)
+  const empStudent = students.find((x) => x.studentName === 'Student Center A');
+  assert.ok(empStudent);
+  assert.equal(empStudent.effectiveRate, 140);
+  assert.equal(empStudent.needsRate, false);
 });
 
 test('Editing one student rate updates all of that student\'s classes (past, upcoming, canceled lost); exact name matching', () => {
@@ -240,8 +244,10 @@ test('Separates two calendars (blueish personal by student vs brown third-party 
   const metrics = E.computeMetrics(tracked, state.settings, NOW.getTime());
   assert.equal(metrics.byCalendar.personal.projected, 200);
   assert.equal(metrics.byCalendar.employer.projected, 290);
-  // Only the real personal student is listed in Students & Rates
-  assert.deepEqual(E.getDetectedStudents(state, NOW).map((x) => x.studentName), ['Noa']);
+  // Students from all active calendars appear in Students & Rates with calendar names
+  const det = E.getDetectedStudents(state, NOW);
+  assert.ok(det.some((x) => x.studentName === 'Noa' && x.calendarNames.includes('My Calendar')));
+  assert.ok(det.some((x) => x.studentName === 'Center Student' && x.calendarNames.includes('Partner Math Center')));
 
   // Ignoring a calendar hides its events entirely
   state.settings.calendarConfigs['cal-brown'].mode = 'ignore';
@@ -327,4 +333,58 @@ test('YouTube reconciliation matches unlisted uploads by student name + date (EN
   // Manual unlink of Roni 22
   E.linkYouTubeVideoToEvent(state, roni22.id, '__none__');
   assert.equal(roni22.youtubeVideo, null);
+});
+
+test('v9 migration auto-enables secondary non-holiday calendars (like a synced brown third-party calendar) while keeping holidays ignored', () => {
+  const legacyV8 = {
+    schemaVersion: 8,
+    settings: {
+      calendarConfigs: {
+        'primary': { id: 'primary', summary: 'My Calendar', primary: true, mode: 'personal', hourlyRate: 0 },
+        'brown-partner@group.calendar.google.com': { id: 'brown-partner@group.calendar.google.com', summary: 'Math Center', backgroundColor: '#795548', mode: 'ignore', hourlyRate: 0 },
+        'en.jewish#holiday@group.v.calendar.google.com': { id: 'en.jewish#holiday@group.v.calendar.google.com', summary: 'Holidays in Israel', mode: 'ignore', hourlyRate: 0 },
+        'family@group.calendar.google.com': { id: 'family@group.calendar.google.com', summary: 'Family', mode: 'ignore', userSetMode: true, hourlyRate: 0 }
+      }
+    },
+    events: [],
+    changeLog: []
+  };
+  const migrated = E.migrateAndSanitizeState(legacyV8, NOW);
+  assert.equal(migrated.schemaVersion, 9);
+  assert.equal(migrated.settings.calendarConfigs['brown-partner@group.calendar.google.com'].mode, 'personal');
+  assert.equal(migrated.settings.calendarConfigs['en.jewish#holiday@group.v.calendar.google.com'].mode, 'ignore');
+  assert.equal(migrated.settings.calendarConfigs['family@group.calendar.google.com'].mode, 'ignore');
+});
+
+test('Rate Groups price multiple students together, update all members when edited, and group Third-Party payouts', () => {
+  const state = E.createCleanState(NOW);
+  E.reconcileGoogleCalendarSync(state, 'personal', [
+    { id: 't1', summary: 'Student A', start: { dateTime: '2026-12-22T15:00:00Z' }, end: { dateTime: '2026-12-22T16:00:00Z' } },
+    { id: 't2', summary: 'Student B', start: { dateTime: '2026-12-23T15:00:00Z' }, end: { dateTime: '2026-12-23T16:30:00Z' } },
+    { id: 'p1', summary: 'Private Dan', start: { dateTime: '2026-12-24T15:00:00Z' }, end: { dateTime: '2026-12-24T16:00:00Z' } }
+  ], WIN_START, WIN_END, NOW, { calendarId: 'cal-brown', summary: 'Third-Party Sync' });
+
+  const grp = E.upsertRateGroup(state.settings, { name: 'Third-Party', rate: 140, isEmployer: true });
+  E.assignStudentToGroup(state.settings, 'Student A', grp.id);
+  E.assignStudentToGroup(state.settings, 'Student B', grp.id);
+  E.upsertStudentRate(state.settings, 'Private Dan', 200);
+
+  let m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.byCalendar.employer.earned, 140 + 210); // 60m + 90m @ 140
+  assert.equal(m.byCalendar.personal.earned, 200);
+  assert.equal(E.getStudentsNeedingRate(state).length, 0);
+
+  // Edit group rate once -> updates BOTH Student A and Student B immediately!
+  E.upsertRateGroup(state.settings, { id: grp.id, name: 'Third-Party', rate: 160, isEmployer: true });
+  m = E.computeMetrics(E.filterTrackedClasses(state, NOW), state.settings, NOW.getTime());
+  assert.equal(m.byCalendar.employer.earned, 160 + 240);
+
+  // Settle all Third-Party group classes together
+  const settled = E.settleGroupPaymentsInState(state, '__employer__', 'Employer Payout', NOW);
+  assert.equal(settled.count, 2);
+  assert.equal(settled.totalILS, 400);
+
+  // Delete group -> returns members to needing a rate
+  E.deleteRateGroup(state.settings, grp.id);
+  assert.equal(E.getStudentsNeedingRate(state).length, 2);
 });

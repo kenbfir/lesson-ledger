@@ -74,7 +74,7 @@
 
   function createCleanState(nowDate = new Date()) {
     return {
-      schemaVersion: 8,
+      schemaVersion: 9,
       ui: {
         tab: 'overview',
         period: 'month',
@@ -100,6 +100,7 @@
         calendarConfigs: {},
         organizerRates: {},
         personalClassColors: {},
+        rateGroups: [],
         studentRates: [],
         ignoredStudents: [],
         youtubeEnabled: false,
@@ -119,6 +120,22 @@
     '7': { labels: ['5-Unit Bagrut', '5-Unit Bagrut Prep'], rate: 220 },
     '3': { labels: ['Small Group', 'Small Group (2-3)'], rate: 260 }
   };
+
+  function isNoiseCalendar(cal) {
+    if (!cal) return false;
+    const id = String(cal.id || '').toLowerCase();
+    const sum = String(cal.summary || '').toLowerCase().trim();
+    if (cal.accessRole === 'freeBusyReader') return true;
+    if (
+      id.includes('#holiday@group.v.calendar.google.com') ||
+      id.includes('#contacts@group.v.calendar.google.com') ||
+      id.includes('#other@group.v.calendar.google.com') ||
+      id.includes('jewish#holiday') ||
+      id.includes('holidays@')
+    ) return true;
+    if (['birthdays', 'holidays in israel', 'jewish holidays', 'hebrew calendar'].includes(sum)) return true;
+    return false;
+  }
 
   // Migrates any older state and strips untouched legacy mock/example data while keeping user customizations
   function migrateAndSanitizeState(raw, nowDate = new Date()) {
@@ -146,6 +163,7 @@
         ? { ...raw.settings.organizerRates }
         : {},
       personalClassColors: cleanedColors,
+      rateGroups: Array.isArray(raw.settings?.rateGroups) ? raw.settings.rateGroups : [],
       studentRates: Array.isArray(raw.settings?.studentRates) ? raw.settings.studentRates : [],
       ignoredStudents: Array.isArray(raw.settings?.ignoredStudents)
         ? raw.settings.ignoredStudents.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean)
@@ -155,6 +173,16 @@
     if (rawSchema < 5) {
       if (Number(mergedSettings.employerHourlyRate) === 135) mergedSettings.employerHourlyRate = 0;
       if (Number(mergedSettings.defaultPrivateRate) === 180) mergedSettings.defaultPrivateRate = 0;
+    }
+
+    // v6-v8 defaulted secondary calendars (like a synced third-party calendar) to 'ignore'.
+    // Auto-enable non-holiday/non-birthday calendars once on upgrade to v9 so their events show up.
+    if (rawSchema < 9 && mergedSettings.calendarConfigs) {
+      for (const cal of Object.values(mergedSettings.calendarConfigs)) {
+        if (cal && cal.mode === 'ignore' && !cal.userSetMode && !isNoiseCalendar(cal)) {
+          cal.mode = 'personal';
+        }
+      }
     }
 
     // If the user previously had sample demo data from v1, wipe mock events/logs/mock student rates
@@ -173,7 +201,7 @@
     const youtubeVideos = Array.isArray(raw.youtubeVideos) ? raw.youtubeVideos : [];
 
     return {
-      schemaVersion: 8,
+      schemaVersion: 9,
       ui: {
         ...fresh.ui,
         ...(raw.ui || {}),
@@ -195,8 +223,56 @@
     return rule && rule.enabled ? rule : null;
   }
 
+  function findRateGroup(settings, groupId) {
+    if (!groupId || !settings || !Array.isArray(settings.rateGroups)) return null;
+    return settings.rateGroups.find((g) => g.id === groupId) || null;
+  }
+
+  function upsertRateGroup(settings, { id, name, rate, isEmployer = false }) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    settings.rateGroups = Array.isArray(settings.rateGroups) ? settings.rateGroups : [];
+    const numericRate = Math.max(0, Number(rate) || 0);
+    const key = clean.toLowerCase();
+    const existing = id
+      ? settings.rateGroups.find((g) => g.id === id)
+      : settings.rateGroups.find((g) => String(g.name || '').trim().toLowerCase() === key);
+    if (existing) {
+      existing.name = clean;
+      existing.rate = numericRate;
+      existing.isEmployer = Boolean(isEmployer);
+      return existing;
+    }
+    const created = {
+      id: 'rg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+      name: clean,
+      rate: numericRate,
+      isEmployer: Boolean(isEmployer)
+    };
+    settings.rateGroups.push(created);
+    return created;
+  }
+
+  function deleteRateGroup(settings, groupId) {
+    if (!settings) return;
+    settings.rateGroups = (settings.rateGroups || []).filter((g) => g.id !== groupId);
+    settings.studentRates = (settings.studentRates || []).filter((r) => {
+      if (r.groupId !== groupId) return true;
+      if (r.rate !== null && r.rate !== undefined && r.rate !== '') {
+        delete r.groupId;
+        return true;
+      }
+      return false;
+    });
+  }
+
   function getEffectiveCalendarRole(ev, settings) {
     if (!ev) return 'personal';
+    const studentRule = findStudentRateRule(ev, settings);
+    if (studentRule && studentRule.groupId) {
+      const grp = findRateGroup(settings, studentRule.groupId);
+      if (grp && grp.isEmployer) return 'employer';
+    }
     const orgRule = getOrganizerRule(ev, settings);
     if (orgRule && orgRule.asEmployer !== false) return 'employer';
     if (ev.googleCalendarId && settings?.calendarConfigs?.[ev.googleCalendarId]) {
@@ -208,14 +284,11 @@
 
   function isTrackedMathClass(ev, settings) {
     if (!ev) return false;
-    // If calendar is explicitly set to 'ignore' in calendarConfigs, hide its events
     if (ev.googleCalendarId && settings?.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') {
       return false;
     }
-    if (getOrganizerRule(ev, settings)) return true;
-    if (getEffectiveCalendarRole(ev, settings) === 'employer') return true;
-    // Personal calendars: every timed event counts as a class, grouped by student name,
-    // unless the user marked that name as "Not a class" (e.g. Dentist, Gym).
+    // Every timed event from any active calendar counts as a class (colors ignored completely),
+    // unless the user marked that event/student name as "Not a class".
     return !isStudentIgnored(getStudentKey(ev), settings);
   }
 
@@ -245,7 +318,7 @@
     const evStudent = String(ev.student || '').trim().toLowerCase();
     const evTitle = String(ev.title || '').trim().toLowerCase();
 
-    // 1. Exact match on student name or full event title (prevents e.g. "Dan" matching "Daniel" or "אור" matching "אורי")
+    // 1. Exact match on student name or full event title (prevents "Dan" matching "Daniel" or "אור" matching "אורי")
     const exact = rules.find((r) => {
       const k = String(r.studentName || '').trim().toLowerCase();
       return k && (k === evStudent || k === evTitle);
@@ -277,11 +350,42 @@
     const numericRate = Math.max(0, Number(rate) || 0);
     if (idx >= 0) {
       settings.studentRates[idx].rate = numericRate;
+      delete settings.studentRates[idx].groupId;
     } else {
       settings.studentRates.push({
         id: 'sr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
         studentName: clean,
         rate: numericRate
+      });
+    }
+  }
+
+  function assignStudentToGroup(settings, studentName, groupId) {
+    const clean = String(studentName || '').trim();
+    if (!clean) return;
+    settings.studentRates = Array.isArray(settings.studentRates) ? settings.studentRates : [];
+    const key = clean.toLowerCase();
+    const idx = settings.studentRates.findIndex((r) => String(r.studentName || '').trim().toLowerCase() === key);
+
+    if (!groupId) {
+      if (idx >= 0) {
+        delete settings.studentRates[idx].groupId;
+        if (settings.studentRates[idx].rate === null || settings.studentRates[idx].rate === undefined || settings.studentRates[idx].rate === '') {
+          settings.studentRates.splice(idx, 1);
+        }
+      }
+      return;
+    }
+
+    if (idx >= 0) {
+      settings.studentRates[idx].groupId = groupId;
+      settings.studentRates[idx].rate = null;
+    } else {
+      settings.studentRates.push({
+        id: 'sr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+        studentName: clean,
+        groupId,
+        rate: null
       });
     }
   }
@@ -292,25 +396,34 @@
     const map = new Map();
     for (const ev of state.events || []) {
       if (ev.googleCalendarId && settings.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') continue;
-      if (getOrganizerRule(ev, settings)) continue;
-      if (getEffectiveCalendarRole(ev, settings) !== 'personal') continue;
       const name = String(ev.student || ev.title || '').trim();
       if (!name) continue;
       const key = name.toLowerCase();
       if (!map.has(key)) {
         const rule = findStudentRateRule(ev, settings);
+        const rateInfo = getHourlyRateInfo(ev, settings);
+        const validGroup = rule && rule.groupId ? findRateGroup(settings, rule.groupId) : null;
         map.set(key, {
           studentName: name,
           key,
           classCount: 0,
           upcomingCount: 0,
-          customRate: rule ? Number(rule.rate) : null,
+          customRate: (!validGroup && rule && rule.rate !== null && rule.rate !== undefined) ? Number(rule.rate) : null,
+          groupId: validGroup ? validGroup.id : null,
+          groupName: validGroup ? validGroup.name : '',
+          effectiveRate: rateInfo.rate,
+          rateSource: rateInfo.source,
+          needsRate: Boolean(rateInfo.needsRate),
+          calendarNames: [],
           ruleId: rule ? rule.id : null,
           ignored: isStudentIgnored(key, settings),
           lastDate: ''
         });
       }
       const row = map.get(key);
+      if (ev.calendarName && !row.calendarNames.includes(ev.calendarName)) {
+        row.calendarNames.push(ev.calendarName);
+      }
       if (ev.status !== 'canceled') {
         row.classCount++;
         if (getClassPhase(ev, nowMs) === 'scheduled') row.upcomingCount++;
@@ -318,18 +431,26 @@
       if (ev.date > row.lastDate) row.lastDate = ev.date;
     }
 
-    // Include any manually configured student rates even if they have 0 synced classes yet
+    // Include any manually configured student rates/assignments even if they have 0 synced classes yet
     for (const r of settings.studentRates || []) {
       const name = String(r.studentName || '').trim();
       if (!name) continue;
       const key = name.toLowerCase();
       if (!map.has(key)) {
+        const validGroup = r.groupId ? findRateGroup(settings, r.groupId) : null;
+        const effRate = validGroup ? Number(validGroup.rate) || 0 : (r.rate !== null && r.rate !== undefined ? Number(r.rate) : 0);
         map.set(key, {
           studentName: name,
           key,
           classCount: 0,
           upcomingCount: 0,
-          customRate: Number(r.rate),
+          customRate: (!validGroup && r.rate !== null && r.rate !== undefined) ? Number(r.rate) : null,
+          groupId: validGroup ? validGroup.id : null,
+          groupName: validGroup ? validGroup.name : '',
+          effectiveRate: effRate,
+          rateSource: validGroup ? validGroup.name : `Student rate (${name})`,
+          needsRate: false,
+          calendarNames: [],
           ruleId: r.id,
           ignored: isStudentIgnored(key, settings),
           lastDate: ''
@@ -339,17 +460,39 @@
 
     return Array.from(map.values()).sort((a, b) =>
       (a.ignored - b.ignored) ||
-      ((a.customRate === null) - (b.customRate === null)) * -1 ||
+      (b.needsRate - a.needsRate) ||
       b.classCount - a.classCount ||
       a.studentName.localeCompare(b.studentName));
   }
 
   function getStudentsNeedingRate(state) {
-    if (Number(state.settings?.defaultPrivateRate) > 0) return [];
-    return getDetectedStudents(state).filter((s) => !s.ignored && s.customRate === null && s.classCount > 0);
+    return getDetectedStudents(state).filter((s) => !s.ignored && s.needsRate && s.classCount > 0);
   }
 
   function getHourlyRateInfo(ev, settings) {
+    // 1. Explicit per-student rate OR assigned Rate Group (always wins, even on third-party calendars)
+    const studentMatch = findStudentRateRule(ev, settings);
+    if (studentMatch) {
+      if (studentMatch.groupId) {
+        const grp = findRateGroup(settings, studentMatch.groupId);
+        if (grp) {
+          return {
+            rate: Number(grp.rate) || 0,
+            source: grp.name,
+            groupId: grp.id,
+            isGroup: true
+          };
+        }
+      }
+      if (studentMatch.rate !== null && studentMatch.rate !== undefined && studentMatch.rate !== '') {
+        return {
+          rate: Number(studentMatch.rate) || 0,
+          source: `Student rate (${studentMatch.studentName})`
+        };
+      }
+    }
+
+    // 2. External invite organizer rule
     const orgRule = getOrganizerRule(ev, settings);
     if (orgRule) {
       return {
@@ -357,28 +500,28 @@
         source: orgRule.label || `Invited by ${ev.organizerEmail}`
       };
     }
+
+    // 3. Calendar-level fixed rate (e.g., if user sets one rate for their whole third-party calendar)
+    const calCfg = ev.googleCalendarId ? settings?.calendarConfigs?.[ev.googleCalendarId] : null;
+    if (calCfg && Number(calCfg.hourlyRate) > 0) {
+      return {
+        rate: Number(calCfg.hourlyRate),
+        source: `${calCfg.summary || 'Calendar'} rate`
+      };
+    }
     const role = getEffectiveCalendarRole(ev, settings);
-    if (role === 'employer') {
-      const calCfg = ev.googleCalendarId ? settings?.calendarConfigs?.[ev.googleCalendarId] : null;
-      const calRate = calCfg && Number(calCfg.hourlyRate) > 0
-        ? Number(calCfg.hourlyRate)
-        : Number(settings.employerHourlyRate) || 0;
+    if (role === 'employer' && Number(settings.employerHourlyRate) > 0) {
       return {
-        rate: calRate,
-        source: (calCfg && calCfg.summary) ? `${calCfg.summary} rate` : 'Third-party fixed rate'
+        rate: Number(settings.employerHourlyRate),
+        source: 'Third-party fixed rate'
       };
     }
-    const studentMatch = findStudentRateRule(ev, settings);
-    if (studentMatch) {
-      return {
-        rate: Number(studentMatch.rate) || 0,
-        source: `Student rate (${studentMatch.studentName})`
-      };
-    }
+
+    // 4. Optional fallback rate
     const def = Number(settings.defaultPrivateRate) || 0;
     return {
       rate: def,
-      source: def > 0 ? 'Default private rate' : 'No rate set',
+      source: def > 0 ? 'Default rate' : 'No rate set',
       needsRate: def <= 0
     };
   }
@@ -429,7 +572,7 @@
     return state.events
       .filter((ev) => {
         if (ev.googleCalendarId && state.settings?.calendarConfigs?.[ev.googleCalendarId]?.mode === 'ignore') return false;
-        return getEffectiveCalendarRole(ev, state.settings) === 'personal' && !isTrackedMathClass(ev, state.settings);
+        return !isTrackedMathClass(ev, state.settings);
       })
       .filter((ev) => isInSelectedPeriod(ev.date, state.ui.period, nowDate))
       .sort((a, b) => (a.date + a.startTime).localeCompare(b.date + b.startTime));
@@ -1022,6 +1165,11 @@
     migrateAndSanitizeState,
     getEffectiveCalendarRole,
     isTrackedMathClass,
+    isNoiseCalendar,
+    findRateGroup,
+    upsertRateGroup,
+    deleteRateGroup,
+    assignStudentToGroup,
     upsertStudentRate,
     getDetectedStudents,
     getStudentsNeedingRate,
